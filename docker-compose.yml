@@ -1,0 +1,14 @@
+version: "3.8"
+
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - LLM_MODEL_PATH=/models/gemma-4-E2B-it-Q4_0.gguf
+      - LLM_THREADS=16
+    volumes:
+      - /mnt/d/llama.cpp/models:/models:ro
+      - ./data:/app/data
+    restart: unless-stopped

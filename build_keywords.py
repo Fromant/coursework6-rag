@@ -2,7 +2,9 @@
 """
 Build keywords and questions from PDF.
 
-Extracts sections, keywords from multiple sources, and generates template-based questions.
+Extracts sections, keywords from key terms tables and subject index,
+and generates template-based questions.
+
 Runs completely offline - no LLM required!
 
 Usage:
@@ -20,9 +22,8 @@ from typing import List, Dict, Any, Optional
 
 import fitz
 
-from app.processors.pdf_keyword_extractor import RedTextKeywordExtractor, SubjectIndexParser, KeywordMerger
+from app.processors.pdf_keyword_extractor import SubjectIndexParser, KeywordMerger
 from app.processors.key_terms_table_parser import KeyTermsTableParser
-from app.processors.text_cleaner import extract_keywords_from_text
 from app.processors.question_template_generator import QuestionTemplateGenerator
 
 
@@ -38,10 +39,49 @@ class SectionExtractor:
         doc = fitz.open(self.pdf_path)
         print(f"PDF has {len(doc)} pages")
 
+        # Section headers appear at the START of a line in the PDF
         section_pattern = re.compile(
-            r'(\d+\.\d+(?:\.\d+)?)\.?\s+([А-Яа-яёЁA-Z][^\n\r]{2,200})',
+            r'^(\d+\.\d+(?:\.\d+)?)\.?\s+([А-Яа-яёЁA-Z][^\n\r]{2,200})',
             re.MULTILINE
         )
+
+        # First pass: identify TOC/overview pages
+        toc_overview_pages = set()
+
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            text = page.get_text("text")
+            if not text:
+                continue
+            matches = list(section_pattern.finditer(text))
+
+            # TOC pages: many sections from different units
+            if len(matches) > 5:
+                toc_overview_pages.add(page_num)
+                continue
+
+            # Unit overview pages: 3+ subsections of the same unit
+            if len(matches) >= 3:
+                unit_prefixes = {}
+                for m in matches:
+                    parts = m.group(1).split('.')
+                    prefix = '.'.join(parts[:2]) if len(parts) >= 2 else m.group(1)
+                    unit_prefixes.setdefault(prefix, []).append(m.group(1))
+
+                for prefix, sec_nums in unit_prefixes.items():
+                    sub_sections = [s for s in sec_nums if len(s.split('.')) >= 3]
+                    if len(sub_sections) >= 3:
+                        toc_overview_pages.add(page_num)
+                        break
+
+            # Pages with unit-level (X/Y) headers + subsections
+            unit_headers = [m for m in matches
+                          if re.search(r'\(\d+/\d+\)', m.group(2))
+                          and len(m.group(1).split('.')) <= 2]
+            if unit_headers and len(matches) >= 2:
+                toc_overview_pages.add(page_num)
+
+        print(f"Found {len(toc_overview_pages)} TOC/overview pages")
 
         sections = []
         for page_num in range(len(doc)):
@@ -55,6 +95,18 @@ class SectionExtractor:
                 continue
 
             matches = list(section_pattern.finditer(text))
+
+            # TOC pages: skip entirely
+            if page_num in toc_overview_pages and len(matches) > 5:
+                continue
+
+            # Unit overview pages: extract ONLY unit-level headers
+            if page_num in toc_overview_pages:
+                unit_headers = [m for m in matches if len(m.group(1).split('.')) == 2]
+                if unit_headers:
+                    matches = [unit_headers[0]]
+                else:
+                    continue
 
             for match in matches:
                 section_num = match.group(1)
@@ -80,9 +132,29 @@ class SectionExtractor:
 
         doc.close()
 
-        seen = {}
+        # Filter out index-of-names sections
+        real_sections = []
         for s in sections:
-            seen[s['section_num']] = s
+            title = s['title']
+            is_names_index = False
+            if s['page'] > 1650:
+                if re.match(r'^[А-ЯЁA-Z\s\-]{3,30}$', title) and len(title) < 50:
+                    is_names_index = True
+                elif re.match(r'^[А-ЯЁA-Z]{3,}\s+[А-Яа-яA-Za-z]', title) and len(title) < 80:
+                    is_names_index = True
+            if is_names_index:
+                continue
+            real_sections.append(s)
+
+        # Filter out TOC entries (pages < 10)
+        content_sections = [s for s in real_sections if s['page'] >= 10]
+
+        # Deduplicate: keep EARLIEST page for each section number
+        seen = {}
+        for s in content_sections:
+            sec_num = s['section_num']
+            if sec_num not in seen or s['page'] < seen[sec_num]['page']:
+                seen[sec_num] = s
 
         sections = list(seen.values())
         sections.sort(key=lambda x: (
@@ -120,9 +192,16 @@ class SectionExtractor:
         if len(title) < 3 or len(title) > 100:
             return None
 
-        bad_patterns = [r'^и\s+\w', r'^для\s+\w', r'^при\s+\w', r'^в\s+\w', r'^на\s+\w', r'^что\s+\w', r'^как\s+\w']
-        for pattern in bad_patterns:
-            if re.search(pattern, title):
+        prose_patterns = [
+            r'^и\s+\w', r'^для\s+\w', r'^при\s+\w', r'^в\s+\w', r'^на\s+\w',
+            r'^что\s+\w', r'^как\s+\w', r'^а\s+\w', r'^но\s+\w', r'^или\s+\w',
+            r'^то\s+\w', r'^если\s+\w', r'^так\s+\w', r'^это\s+\w', r'^уже\s+\w',
+            r'^все[мхго]?\s', r'^такой\s', r'^который\s', r'^может\s', r'^нужно\s',
+            r'^надо\s', r'^можно\s', r'^следует\s', r'^показ', r'^проще\s',
+            r'^всего\s', r'^опираясь\s', r'^основываясь\s',
+        ]
+        for pattern in prose_patterns:
+            if re.search(pattern, title, re.IGNORECASE):
                 return None
 
         return title[:100]
@@ -130,89 +209,73 @@ class SectionExtractor:
 
 def build_keywords(pdf_path: str, output_path: str):
     """
-    Build complete index with keywords from all sources and template-based questions.
+    Build complete index with keywords and template-based questions.
 
-    Keyword priority:
+    Keyword sources (priority order):
     1. Key terms tables (авторские ключевые термины)
     2. Subject index (предметный указатель)
-    3. Red text keywords
-    4. Frequency-based fallback
-    
-    Questions are always generated with reference answers from section content.
     """
     print("=" * 70)
     print("KEYWORD AND QUESTION EXTRACTION")
     print("=" * 70)
 
     # Step 1: Extract sections
-    print("\n[1/5] Extracting sections...")
+    print("\n[1/4] Extracting sections...")
     section_extractor = SectionExtractor(pdf_path)
     sections = section_extractor.extract_sections()
 
-    # Step 2: Key terms tables (HIGHEST PRIORITY)
-    print("\n[2/5] Parsing key terms tables...")
+    # Step 2: Key terms tables
+    print("\n[2/4] Parsing key terms tables...")
     table_parser = KeyTermsTableParser(pdf_path)
     key_terms = table_parser.extract_all_key_terms()
 
-    # Step 3: Red text keywords
-    print("\n[3/5] Extracting red text keywords...")
-    red_extractor = RedTextKeywordExtractor(pdf_path)
-    red_keywords = red_extractor.extract_all_red_keywords()
-    print(f"  Found on {len(red_keywords)} pages")
-
-    # Step 4: Subject index
-    print("\n[4/5] Parsing subject index...")
+    # Step 3: Subject index
+    print("\n[3/4] Parsing subject index...")
     subject_parser = SubjectIndexParser(pdf_path)
     subject_index = subject_parser.extract_subject_index()
 
-    # Step 5: Frequency fallback
-    print("\n[5/5] Building frequency keywords...")
-    doc = fitz.open(pdf_path)
-    freq_keywords = {}
-    for page_num in range(len(doc)):
-        page = doc[page_num]
-        text = page.get_text("text")
-        if text:
-            freq_keywords[page_num + 1] = extract_keywords_from_text(text, top_k=15)
-    doc.close()
-
-    # Merge all sources
-    print("\nMerging keywords...")
-    sections = KeywordMerger.merge_keywords_with_tables(
+    # Step 4: Merge keywords
+    print("\n[4/4] Merging keywords...")
+    sections = KeywordMerger.merge_keywords(
         key_terms=key_terms,
         subject_index=subject_index,
-        red_keywords=red_keywords,
-        frequency_keywords=freq_keywords,
         sections=sections,
     )
 
-    # Generate template-based questions with reference answers
-    print("\nGenerating template-based questions with reference answers...")
+    # Generate questions with reference answers
+    print("\nGenerating questions with reference answers...")
     question_gen = QuestionTemplateGenerator()
-    
+
     doc = fitz.open(pdf_path)
     total_questions = 0
-    
+
     for idx, section in enumerate(sections):
-        # Get section text for generating reference answers
         page_num = section['page'] - 1  # Convert to 0-based
         section_text = ""
         if 0 <= page_num < len(doc):
-            # Get text from main page + next 2 pages
             texts = []
-            for p in range(page_num, min(page_num + 3, len(doc))):
+            # Capture up to 5 pages to cover the full section content
+            for p in range(page_num, min(page_num + 5, len(doc))):
                 text = doc[p].get_text("text")
                 if text and len(text) > 50:
                     texts.append(text)
-            section_text = '\n\n'.join(texts)[:2000]  # Limit context
-        
+            section_text = '\n\n'.join(texts)[:5000]
+
+        # Strip page header artifacts like "(X/Y)" and page numbers from text
+        section_text = re.sub(r'\s*\(\d+/\d+\)\s*', ' ', section_text)
+        section_text = re.sub(r'^\d+\s*/\s*\d+\s*$', '', section_text, flags=re.MULTILINE)
+        section_text = ' '.join(section_text.split())  # Normalize whitespace
+
+        # Store page text for RAG retrieval
+        section["page_text"] = section_text
+
         questions = question_gen.generate_questions(section, section_text=section_text, num_questions=3)
         section["quiz_questions"] = questions
         total_questions += len(questions)
-        
+
         if (idx + 1) % 100 == 0:
             print(f"  Generated questions for {idx + 1}/{len(sections)} sections")
-    
+
     doc.close()
     print(f"  ✅ Generated {total_questions} questions for {len(sections)} sections")
 
@@ -225,11 +288,7 @@ def build_keywords(pdf_path: str, output_path: str):
     # Stats
     with_key_terms = sum(1 for s in sections if s.get('keywords_by_source', {}).get('key_terms', 0) > 0)
     with_subject = sum(1 for s in sections if s.get('keywords_by_source', {}).get('subject_index', 0) > 0)
-    with_red = sum(1 for s in sections if s.get('keywords_by_source', {}).get('red', 0) > 0)
-    only_freq = sum(1 for s in sections if s.get('keywords_by_source', {}).get('key_terms', 0) == 0
-                   and s.get('keywords_by_source', {}).get('subject_index', 0) == 0
-                   and s.get('keywords_by_source', {}).get('red', 0) == 0)
-    total_questions = sum(len(s.get('quiz_questions', [])) for s in sections)
+    no_keywords = sum(1 for s in sections if not s.get('keywords', []))
 
     print("\n" + "=" * 70)
     print("✅ KEYWORD AND QUESTION EXTRACTION COMPLETE!")
@@ -237,8 +296,7 @@ def build_keywords(pdf_path: str, output_path: str):
     print(f"   Keywords sources:")
     print(f"     - Key terms tables: {with_key_terms}/{len(sections)} sections")
     print(f"     - Subject index: {with_subject}/{len(sections)} sections")
-    print(f"     - Red text: {with_red}/{len(sections)} sections")
-    print(f"     - Frequency only: {only_freq}/{len(sections)} sections")
+    print(f"     - No keywords: {no_keywords}/{len(sections)} sections")
     print(f"   Quiz questions: {total_questions}")
     print(f"   File: {output_path}")
     print("=" * 70)

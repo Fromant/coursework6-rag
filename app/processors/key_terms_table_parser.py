@@ -4,22 +4,35 @@ Key terms table parser.
 Extracts key terms from the "Ключевые термины и обозначения" tables
 found at the beginning of each unit in the textbook.
 
-This is the MOST authoritative source for keywords since it's
-explicitly provided by the textbook authors.
+Table format (3 columns extracted as sequential lines):
+    1.1.1.                        ← section number
+    Элементы и множе-              ← title (may span 1-2 lines with hyphenation)
+    ста
+    ∈ — отношение принадлежности; ← key terms (may span 1-3+ lines, semicolon-separated)
+    ∅ — пустое множество;
+    ...
+
+The key heuristic: title lines have NO semicolons, key term lines DO.
 """
 
 import re
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any
 import fitz
+
+from app.processors.text_cleaner import is_valid_keyword
 
 
 class KeyTermsTableParser:
     """
     Parses key terms tables from textbook units.
 
-    Table format:
-    № | Название параграфа | Ключевые термины и обозначения
-    1.1.1. | Элементы и множества | ∈ — отношение принадлежности; ∅ — пустое множество
+    The tables have 3 columns that PyMuPDF extracts as sequential text lines:
+    - Section number (e.g., "1.1.1.")
+    - Section title (may span multiple lines, with hyphenation)
+    - Key terms (semicolon-separated, may span multiple lines)
+
+    Detection: a line with semicolons = key terms. Lines without semicolons
+    after a section number = title.
     """
 
     def __init__(self, pdf_path: str):
@@ -61,87 +74,174 @@ class KeyTermsTableParser:
         # Fix hyphenated line breaks BEFORE parsing
         table_text = re.sub(r'(\w+)-\s*\n\s*(\w+)', r'\1\2', table_text)
 
-        # Parse section entries
-        entries = []
         lines = table_text.split('\n')
+        entries = []
 
         current_section = None
-        current_title = None
-        current_terms = []
+        current_title_parts = []
+        current_terms_parts = []
+        state = 'looking_for_section'  # looking_for_section | in_title | in_terms
 
         for line in lines:
             line = line.strip()
             if not line:
                 continue
 
-            # Check if line starts with section number (e.g., "1.1.1.", "8.3.5.*")
-            section_match = re.match(r'^(\d+\.\d+(?:\.\d+)?\.?\*?)\s*(.*)', line)
+            # Check if this is a section number line (standalone)
+            section_match = re.match(r'^(\d+\.\d+(?:\.\d+)?)\.?\*?\s*$', line)
+
+            # Also check for section number with inline title (e.g., "9.6.3.* Алгоритм Краскала")
+            section_title_match = re.match(r'^(\d+\.\d+(?:\.\d+)?)\.?\*?\s+([А-Яа-яёЁA-Z][^\n]{2,150})$', line)
+
+            if section_title_match:
+                # Section number + title on same line
+                new_section = section_title_match.group(1).strip()
+                new_title = section_title_match.group(2).strip()
+
+                # Save previous entry
+                if current_section and current_title_parts:
+                    entries.append(self._build_entry(
+                        current_section, current_title_parts, current_terms_parts
+                    ))
+
+                current_section = new_section
+                current_title_parts = [new_title]
+                current_terms_parts = []
+                state = 'in_title'
+                continue
 
             if section_match:
-                # Save previous entry if exists
-                if current_section and current_terms:
-                    entries.append({
-                        'section_num': current_section.rstrip('.*'),
-                        'section_title': current_title,
-                        'key_terms': current_terms,
-                    })
+                # Save previous entry
+                if current_section and current_title_parts:
+                    entries.append(self._build_entry(
+                        current_section, current_title_parts, current_terms_parts
+                    ))
 
                 current_section = section_match.group(1).strip()
-                rest = section_match.group(2).strip()
+                current_title_parts = []
+                current_terms_parts = []
+                state = 'in_title'
+                continue
 
-                if rest:
-                    current_title = rest
-                    current_terms = []
+            if current_section is None:
+                continue
+
+            if state == 'in_title':
+                # Detect if this line is key terms or still part of the title.
+                # Key terms lines have list-like punctuation:
+                #   - semicolons: "термин1; термин2"
+                #   - comma + word: "термин1, термин2, термин3"
+                # Title lines are short noun phrases without lists.
+                if ';' in line or re.search(r',\s*[А-Яа-яA-Za-z]', line):
+                    state = 'in_terms'
+                    current_terms_parts.append(line)
                 else:
-                    current_title = None
-                    current_terms = []
-            elif current_section:
-                # This line contains key terms or continuation of title
-                if not current_title:
-                    current_title = line
+                    current_title_parts.append(line)
+
+            elif state == 'in_terms':
+                # Check for section number + inline title
+                if section_title_match:
+                    entries.append(self._build_entry(
+                        current_section, current_title_parts, current_terms_parts
+                    ))
+                    current_section = section_title_match.group(1).strip()
+                    current_title_parts = [section_title_match.group(2).strip()]
+                    current_terms_parts = []
+                    state = 'in_title'
+                # Check for standalone section number
+                elif section_match:
+                    entries.append(self._build_entry(
+                        current_section, current_title_parts, current_terms_parts
+                    ))
+                    current_section = re.match(
+                        r'^(\d+\.\d+(?:\.\d+)?)\.?\*?\s*$', line
+                    ).group(1).strip()
+                    current_title_parts = []
+                    current_terms_parts = []
+                    state = 'in_title'
                 else:
-                    # Parse key terms from this line
-                    terms = self._parse_key_terms_line(line)
-                    current_terms.extend(terms)
+                    # Continuation of key terms (might not have semicolons on every line)
+                    current_terms_parts.append(line)
 
         # Save last entry
-        if current_section and current_terms:
-            entries.append({
-                'section_num': current_section.rstrip('.*'),
-                'section_title': current_title,
-                'key_terms': current_terms,
-            })
+        if current_section and current_title_parts:
+            entries.append(self._build_entry(
+                current_section, current_title_parts, current_terms_parts
+            ))
 
         return entries
 
-    def _parse_key_terms_line(self, line: str) -> List[str]:
-        """
-        Parse key terms from a line.
+    def _build_entry(
+        self,
+        section_num: str,
+        title_parts: List[str],
+        terms_parts: List[str],
+    ) -> Dict[str, Any]:
+        """Build a parsed entry from collected parts."""
+        # Join title parts and clean up
+        title = ' '.join(title_parts).strip()
+        title = re.sub(r'\s+', ' ', title)
 
-        Formats:
-        - "∈ — отношение принадлежности; ∅ — пустое множество"
-        - "Система различных представителей; совершенное паросочетание"
-        - "Латинский прямоугольник; ортогональные латинские квадраты"
+        # Parse key terms from the terms text
+        full_terms_text = ' '.join(terms_parts)
+        key_terms = self._parse_key_terms_text(full_terms_text)
+
+        return {
+            'section_num': section_num.rstrip('.* '),
+            'section_title': title,
+            'key_terms': key_terms,
+        }
+
+    def _parse_key_terms_text(self, text: str) -> List[str]:
+        """
+        Parse key terms from semicolon-separated text.
+
+        Format: "термин1; термин2, подтермин2; термин3"
+        Also handles: "∈ — отношение принадлежности; ∅ — пустое множество"
         """
         terms = []
 
-        # Split by semicolons
-        parts = line.split(';')
+        # Split by semicolons (primary separator)
+        parts = text.split(';')
 
         for part in parts:
             part = part.strip()
             if not part:
                 continue
 
-            # Remove symbols and mathematical notation
-            # Keep only Russian/English words (4+ chars to avoid fragments)
-            words = re.findall(r'[А-Яа-яёЁA-Za-z]{4,}', part)
+            # Remove mathematical notation and symbols (∅, ∈, ⊂, etc.)
+            # Also remove definitions like "X — определение"
+            # We want just the term names
 
-            if words:
-                # Join words that form a single term
+            # Split by commas and em-dashes for multi-term lines
+            subparts = re.split(r'[,\u2014\u2013—]+', part)
+
+            for subpart in subparts:
+                subpart = subpart.strip()
+                if not subpart:
+                    continue
+
+                # For "∈ — отношение принадлежности", extract "отношение принадлежности"
+                # Remove leading symbols
+                subpart = re.sub(r'^[∅∈∀∃⊂⊃⊆⊇∪∩∑∏≈≤≥≠±×÷∞¬∧∨→↔\|{}()]+[\s—-]*', '', subpart)
+                subpart = subpart.strip(' —-')
+
+                if not subpart:
+                    continue
+
+                # Extract Russian/English words (3+ chars)
+                words = re.findall(r'[А-Яа-яёЁA-Za-z]{3,}', subpart)
+
+                if not words:
+                    continue
+
                 term = ' '.join(words)
-                if 4 <= len(term) <= 100:
-                    terms.append(term.lower())
+
+                # Validate
+                if 3 <= len(term) <= 100 and is_valid_keyword(words[0]):
+                    # Limit to 4 words per term (avoids run-on phrases)
+                    if len(words) <= 4:
+                        terms.append(term.lower())
 
         return terms
 
@@ -165,10 +265,7 @@ class KeyTermsTableParser:
                 key_terms = entry['key_terms']
 
                 if section_num and key_terms:
-                    # Normalize section number (remove trailing dots and asterisks)
-                    section_num = section_num.rstrip('.* ')
-
-                    if section_num and section_num not in all_key_terms:
+                    if section_num not in all_key_terms:
                         all_key_terms[section_num] = []
                     all_key_terms[section_num].extend(key_terms)
 

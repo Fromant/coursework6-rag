@@ -79,8 +79,8 @@ def is_truncated_word(word: str) -> bool:
 
     # Check if word ends with common Russian stem that's incomplete
     truncated_stems = {
-        'множе', 'отно', 'отноше', 'вычисле', 'определе', 'множе',
-        'свойст', 'алгоритм', 'граф', 'функц', 'матриц', 'вероятност',
+        'множе', 'отно', 'отноше', 'вычисле', 'определе',
+        'свойст', 'функц', 'матриц', 'вероятност',
         'дерев', 'разбиен', 'покрыт', 'композ', 'бин', 'послед',
         'отношен', 'определен', 'вычислен', 'преобразова', 'преобразован',
         'эквивалентн', 'непрерывн', 'дифференци', 'интегральн',
@@ -98,9 +98,11 @@ def is_truncated_word(word: str) -> bool:
             return True
         # Ends with typical incomplete stem
         for ending in COMMON_RUSSIAN_ENDINGS:
-            if word_lower.endswith(ending[:len(ending)//2]):
-                # Only first half of ending - likely truncated
-                if not word_lower.endswith(ending):
+            half_len = len(ending) // 2
+            if half_len >= 2:  # Only check halves of 2+ chars
+                half = ending[:half_len]
+                if word_lower.endswith(half) and not word_lower.endswith(ending):
+                    # Only first half of ending - likely truncated
                     return True
 
     return False

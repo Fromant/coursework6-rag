@@ -14,39 +14,93 @@ class SearchResult:
 
 
 class BM25Search:
+    """
+    BM25 search combining all content sources into a single corpus.
+
+    Each section's corpus document is: "{title} {keywords} {page_text}"
+    This ensures title, keywords, and page content all contribute to BM25 IDF.
+
+    Additional boosts:
+    - Title exact phrase match: 2x multiplier
+    - Title word overlap: proportional bonus
+    """
+
     def __init__(self, sections: List[Dict[str, Any]]):
         self.sections = sections
-        self.corpus = [f"{s['title']} {' '.join(s.get('keywords', []))}" for s in sections]
+
+        # Build combined corpus: title + keywords + page_text
+        self.corpus = []
+        for s in sections:
+            parts = [
+                s.get('title', ''),
+                ' '.join(s.get('keywords', [])),
+                s.get('page_text', ''),
+            ]
+            self.corpus.append(' '.join(parts))
+
         self._build_index()
 
     def _build_index(self):
         from rank_bm25 import BM25Okapi
 
-        tokenized_corpus = []
-        for doc in self.corpus:
-            tokens = re.findall(r'\b\w+\b', doc.lower())
-            tokenized_corpus.append(tokens)
+        tokenized = [self._tokenize(text) for text in self.corpus]
+        self.bm25 = BM25Okapi(tokenized)
+        print(f"BM25 index built on combined corpus ({len(self.sections)} docs)")
 
-        self.bm25 = BM25Okapi(tokenized_corpus)
-        print("BM25 index built")
+    def _tokenize(self, text: str) -> List[str]:
+        return re.findall(r'\b\w+\b', text.lower())
 
     def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
-        query_tokens = re.findall(r'\b\w+\b', query.lower())
-        scores = self.bm25.get_scores(query_tokens)
+        query_tokens = self._tokenize(query)
 
-        top_indices = np.argsort(scores)[::-1][:top_k]
+        if not query_tokens:
+            return []
+
+        # Primary BM25 scores from combined corpus
+        bm25_scores = self.bm25.get_scores(query_tokens)
+
+        # Title exact phrase match bonus
+        query_lower = query.lower().strip()
+        bonuses = np.zeros(len(self.sections))
+        for i, s in enumerate(self.sections):
+            t = s.get('title', '').lower()
+            if query_lower in t:
+                # Full phrase match in title: strong signal
+                bonuses[i] = max(bm25_scores.max() * 2.0, 2.0)
+            else:
+                # Partial word match in title
+                title_words = set(self._tokenize(t))
+                query_word_overlap = sum(1 for qt in query_tokens if qt in title_words)
+                if query_word_overlap > 0:
+                    bonuses[i] = query_word_overlap / len(query_tokens) * max(bm25_scores.max() * 0.5, 0.5)
+
+        # Section specificity: prefer deeper (more specific) sections
+        # 9.6.4 > 9.6 for the same query, since child sections have actual content
+        # while parent sections are often overview pages
+        for i, s in enumerate(self.sections):
+            depth = s['section_num'].count('.')  # 9.6=1, 9.6.4=2
+            if depth >= 2:  # Subsection (has at least 3 parts like 9.6.4)
+                bonuses[i] += bm25_scores.max() * 0.15 if bm25_scores.max() > 0 else 0.15
+
+        # Combined score
+        combined = bm25_scores + bonuses
+
+        # Sort and return top results
+        top_indices = np.argsort(combined)[::-1]
 
         results = []
         for idx in top_indices:
-            if scores[idx] > 0:
+            if combined[idx] > 0:
                 s = self.sections[idx]
                 results.append(SearchResult(
                     section_num=s['section_num'],
                     title=s['title'],
                     page=s['page'],
-                    score=float(scores[idx]),
+                    score=float(combined[idx]),
                     keywords=s.get('keywords', [])
                 ))
+                if len(results) >= top_k:
+                    break
 
         return results
 
