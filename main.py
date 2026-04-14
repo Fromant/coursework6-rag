@@ -1,5 +1,8 @@
 import random
 import os
+import hashlib
+import time
+import threading
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, Request, HTTPException
@@ -22,6 +25,13 @@ sections_index = []
 answer_validator = None
 rag_chat_engine = None
 total_pages = 0
+_model_loaded = False  # True once model is fully warmed up
+
+# Simple in-memory chat cache: key -> (response, timestamp)
+# Max entries and TTL to avoid unbounded growth
+CHAT_CACHE_MAX_ENTRIES = 256
+CHAT_CACHE_TTL_SECONDS = 3600  # 1 hour
+_chat_cache = {}
 
 
 class SearchRequest(BaseModel):
@@ -68,12 +78,12 @@ async def startup_event():
     search_engine = create_search_engine(sections_index)
     print("Search engine ready!")
 
-    # Initialize answer validator with semantic similarity
-    print("Loading answer validator model...")
+    # Initialize answer validator with semantic similarity (lazy model loading)
+    print("Initializing answer validator...")
     answer_validator = initialize_validator()
-    print("Answer validator ready!")
+    print("Answer validator initialized (model loads on first use)")
 
-    # Initialize RAG chat engine (optional - only if model is available)
+    # Initialize RAG chat engine in background — don't block startup
     model_path = os.environ.get("LLM_MODEL_PATH", "/models/gemma-4-E2B-it-Q4_0.gguf")
     if os.path.exists(model_path):
         try:
@@ -84,7 +94,23 @@ async def startup_event():
                 n_ctx=8192,
                 n_threads=int(os.environ.get("LLM_THREADS", "16")),
             )
-            print(f"RAG chat engine ready! (model: {os.path.basename(model_path)})")
+            # Warm up the model in background (load into RAM, cache first tokens)
+            def _warmup():
+                global _model_loaded
+                try:
+                    rag_chat_engine.load_model()
+                    # Quick warm-up generation
+                    rag_chat_engine.model.create_chat_completion(
+                        messages=[{"role": "user", "content": "."}],
+                        max_tokens=1, temperature=0,
+                    )
+                    _model_loaded = True
+                    print(f"RAG chat engine warmed up! (model: {os.path.basename(model_path)})")
+                except Exception as e:
+                    print(f"Warning: RAG chat engine warmup failed: {e}")
+
+            threading.Thread(target=_warmup, daemon=True).start()
+            print(f"RAG chat engine created, warming up in background... (model: {os.path.basename(model_path)})")
         except Exception as e:
             print(f"Warning: RAG chat engine failed to load: {e}")
             rag_chat_engine = None
@@ -319,6 +345,43 @@ async def validate_answer(req: ValidateRequest):
 # ==================== RAG Chat API ====================
 
 
+def _make_cache_key(message: str, top_k: int) -> str:
+    """Create a deterministic cache key from message and top_k."""
+    raw = f"{message.strip().lower()}|{top_k}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cache_cleanup():
+    """Remove expired entries from the cache."""
+    now = time.time()
+    expired = [k for k, (_, ts) in _chat_cache.items() if now - ts > CHAT_CACHE_TTL_SECONDS]
+    for k in expired:
+        del _chat_cache[k]
+
+
+def _cache_get(key: str) -> Optional[dict]:
+    """Get value from cache if not expired."""
+    _cache_cleanup()
+    if key in _chat_cache:
+        value, ts = _chat_cache[key]
+        if time.time() - ts <= CHAT_CACHE_TTL_SECONDS:
+            return value
+        else:
+            del _chat_cache[key]
+    return None
+
+
+def _cache_set(key: str, value: dict):
+    """Set value in cache, evicting oldest if at capacity."""
+    _cache_cleanup()
+    # Evict if at capacity
+    if len(_chat_cache) >= CHAT_CACHE_MAX_ENTRIES:
+        # Remove the oldest entry
+        oldest_key = min(_chat_cache, key=lambda k: _chat_cache[k][1])
+        del _chat_cache[oldest_key]
+    _chat_cache[key] = (value, time.time())
+
+
 class ChatRequest(BaseModel):
     message: str
     top_k: int = 5
@@ -337,6 +400,12 @@ async def chat(request: ChatRequest):
 
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Empty message")
+
+    # Check cache
+    cache_key = _make_cache_key(request.message, request.top_k)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
 
     # If chat engine is not available, use fallback
     if not rag_chat_engine:
@@ -374,12 +443,15 @@ async def chat(request: ChatRequest):
         else:
             answer = "К сожалению, не удалось найти информацию по вашему вопросу. Попробуйте переформулировать вопрос."
 
-        return JSONResponse({
+        response_data = {
             'answer': answer,
             'context_sections': context_sections,
             'generation_time': 0,
             'model': 'fallback',
-        })
+            'model_ready': False,
+        }
+        _cache_set(cache_key, response_data)
+        return JSONResponse(response_data)
 
     # Use RAG chat engine
     try:
@@ -387,6 +459,8 @@ async def chat(request: ChatRequest):
             query=request.message,
             top_k=request.top_k,
         )
+        result['model_ready'] = _model_loaded
+        _cache_set(cache_key, result)
         return JSONResponse(result)
     except Exception as e:
         print(f"Chat error: {e}")

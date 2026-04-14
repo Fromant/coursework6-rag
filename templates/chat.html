@@ -377,6 +377,19 @@
             font-size: 1.15em;
         }
 
+        /* Bullet lists */
+        .message-content ul {
+            margin: 0.5rem 0;
+            padding-left: 1.25rem;
+            list-style-type: disc;
+            list-style-position: outside;
+        }
+
+        .message-content ul li {
+            margin-bottom: 0.25rem;
+            line-height: 1.5;
+        }
+
         /* Blockquotes */
         .message-content blockquote {
             border-left: 3px solid #3498db;
@@ -647,19 +660,47 @@
             // Headers: #### text
             html = html.replace(/^#{1,4}\s+(.+)$/gm, '<strong>$1</strong>');
 
-            // Bold: **text**
+            // Bold: **text** (do before italic to avoid conflicts with * lists)
             html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
 
-            // Italic: *text*
-            html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
-
             // Bullet lists: "- item" or "* item"
-            html = html.replace(/^[*\-]\s+(.+)$/gm, '<li>$1</li>');
+            // Handle bullet followed by any content (including HTML tags like <strong>)
+            html = html.replace(/^[*]\s+(.+)$/gm, '<li>$1</li>');
+            html = html.replace(/^[-]\s+(.+)$/gm, '<li>$1</li>');
             // Wrap consecutive <li> in <ul>
-            html = html.replace(/((?:<li>.*<\/li>\s*)+)/g, '<ul>$1</ul>');
+            html = html.replace(/((?:<li>.*<\/li>\n?)+)/g, '<ul>$1</ul>');
+
+            // Clean up stray standalone '*' at start of line (artifact from LLM)
+            // Matches lines that are just "*" with optional whitespace
+            html = html.replace(/^[*]\s*$/gm, '');
+
+            // Italic: *text* (after bullets, so "* item" isn't consumed)
+            html = html.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
 
             // Blockquotes: > text
             html = html.replace(/^>\s+(.+)$/gm, '<blockquote>$1</blockquote>');
+
+            // Clean up KaTeX duplicate artifacts:
+            // LLMs often output "$formula$ formula_text" — the formula_text is a
+            // plain-text duplicate of the LaTeX. Remove it if it closely matches.
+            html = html.replace(/\$\$([^$]+)\$\$\s*([А-Яа-яA-Za-z][^\n]*)/g, (match, latex, plain) => {
+                // Strip LaTeX commands from both to compare
+                const cleanLatex = latex.replace(/\\[a-zA-Z]+/g, ' ').replace(/[^a-zA-ZА-Яа-яёЁ]/g, '').toLowerCase();
+                const cleanPlain = plain.replace(/[^a-zA-ZА-Яа-яёЁ]/g, '').toLowerCase();
+                if (cleanLatex && cleanPlain && cleanPlain.startsWith(cleanLatex)) {
+                    return `$$${latex}$$`;
+                }
+                return match;
+            });
+            // Same for inline $...$
+            html = html.replace(/\$([^$\n]+)\$\s*([А-Яа-яA-Za-z][^\s\n]{2,})/g, (match, latex, plain) => {
+                const cleanLatex = latex.replace(/\\[a-zA-Z]+/g, ' ').replace(/[^a-zA-ZА-Яа-яёЁ]/g, '').toLowerCase();
+                const cleanPlain = plain.replace(/[^a-zA-ZА-Яа-яёЁ]/g, '').toLowerCase();
+                if (cleanLatex && cleanPlain && cleanPlain.startsWith(cleanLatex)) {
+                    return `$${latex}$ `;
+                }
+                return match;
+            });
 
             // Paragraphs: split by double newlines, wrap non-HTML blocks
             html = html.split('\n\n').map(p => {
@@ -675,7 +716,7 @@
                 return `<p>${content.replace(/\n/g, '<br>')}</p>`;
             });
 
-            // Bullet points
+            // Bullet points character
             html = html.replace(/•/g, '•');
 
             return html;

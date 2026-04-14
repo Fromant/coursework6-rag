@@ -11,4 +11,8 @@ services:
     volumes:
       - /mnt/d/llama.cpp/models:/models:ro
       - ./data:/app/data
+      - hf-cache:/root/.cache/huggingface
     restart: unless-stopped
+
+volumes:
+  hf-cache:

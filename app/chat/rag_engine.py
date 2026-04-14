@@ -64,7 +64,7 @@ class RAGChatEngine:
             raise FileNotFoundError(f"Model not found: {self.model_path}")
 
         print(f"Loading LLM: {model_file.name}...")
-        print(f"  Context: {self.n_ctx}, Threads: {self.n_threads}")
+        print(f"  Context: {self.n_ctx}, Threads: {self.n_threads}, mmap: True")
 
         self.model = Llama(
             model_path=str(model_file),
@@ -72,7 +72,8 @@ class RAGChatEngine:
             n_threads=self.n_threads,
             n_gpu_layers=0,  # CPU only
             verbose=False,
-            use_mlock=True,  # Lock memory to avoid swapping
+            use_mlock=False,  # Avoid full RAM load — use mmap instead
+            mmap=True,        # Memory-map the model file (fast startup, pages loaded on demand)
         )
         print(f"  Model loaded: {model_file.name}")
 
