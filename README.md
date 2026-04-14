@@ -13,32 +13,23 @@
 ## Требования
 
 - Docker и Docker Compose
-- Python 3.11+ (только для генерации индекса)
+- PDF-учебник (`books/DM2024.pdf`)
 - CPU-only
 - ~2.5GB RAM (без LLM) / ~5GB RAM (с LLM)
 - ~500MB disk space
 
 ## Быстрый старт
 
-### 1. Подготовка данных (один раз)
+### 1. Подготовить файлы
+
+Положить учебник:
 
 ```bash
-# Положить учебник в books/DM2024.pdf
-
-# Создать venv и установить зависимости
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-
-# Запустить генерацию индекса
-python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.json
+mkdir -p books
+# Скопировать PDF → books/DM2024.pdf
 ```
 
-Генерация занимает 2-5 минут. Данные сохранятся в `data/`.
-
-### 2. Скачать модели
-
-Создайте директорию `models/` и поместите в неё GGUF-модели:
+Скачать GGUF-модели в папку `models/`:
 
 **LLM для чата** (одна из):
 - [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/gemma-4-E2B-it-GGUF) (~2GB, рекомендуется)
@@ -49,39 +40,50 @@ python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.jso
 
 ```bash
 mkdir -p models/
-# Скачайте модели в папку models/ (например, через huggingface-cli или git lfs)
 huggingface-cli download bartowski/gemma-4-E2B-it-GGUF gemma-4-E2B-it-Q4_0.gguf --local-dir models/ --local-dir-use-symlinks false
 huggingface-cli download bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf --local-dir models/ --local-dir-use-symlinks false
 ```
 
-Или скачайте вручную и положите файлы в `models/`.
-
-### 3. Настроить модели
-
-Скопируйте `.env.example` в `.env` и укажите имена файлов моделей:
+### 2. Настроить модели
 
 ```bash
 cp .env.example .env
 ```
 
+В `.env` указать пути к моделям (по умолчанию уже прописаны):
+
 ```ini
-# .env
 LLM_MODEL_PATH=/models/gemma-4-E2B-it-Q4_0.gguf
-LLM_THREADS=4
+LLM_THREADS=16
 EMBEDDING_MODEL_PATH=/models/paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf
 ```
 
-Все пути указаны относительно контейнера (`/models/` = папка `models/` в проекте).
-
-### 4. Запустить приложение
+### 3. Собрать и запустить
 
 ```bash
 docker compose up --build -d
 ```
 
-### 5. Открыть в браузере
+При сборке Docker автоматически:
+1. Извлекает текст из PDF
+2. Строит индекс секций с ключевыми словами
+3. Генерирует PNG страниц
+4. Упаковывает всё в образ
+
+### 4. Открыть в браузере
 
 `http://localhost:8000`
+
+## Локальная генерация индекса (без Docker)
+
+Если нужно перестроить индекс без Docker:
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.json
+```
 
 ## Без моделей
 
@@ -93,18 +95,13 @@ docker compose up --build -d
 
 Повторные запросы к чату возвращают результат мгновенно (TTL 1 час, до 256 записей). Кэш сбрасывается при перезапуске сервера.
 
-## Доступ к данным
-
-- `data/pages/` — PNG изображения страниц учебника
-- `data/sections_index.json` — индекс секций с вопросами и текстом страниц
-
 ## Структура проекта
 
 ```
 coursework6-uxui/
   main.py                    # FastAPI приложение
   docker-compose.yml         # Docker Compose конфигурация
-  Dockerfile                 # Docker конфигурация
+  Dockerfile                 # Multi-stage: build index → runtime
   .env.example               # Пример конфигурации моделей
   build_keywords.py          # Скрипт генерации индекса
   app/
@@ -123,12 +120,7 @@ coursework6-uxui/
     index.html             # UI поиска
     chat.html              # UI RAG-чата (KaTeX + markdown)
     simulator.html         # UI тренажёра
-  data/
-    pages/                 # PNG страницы
-    sections_index.json   # Индекс секций
-  models/                  # GGUF модели (LLM + embedding)
-    gemma-4-E2B-it-Q4_0.gguf
-    paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf
+  models/                  # GGUF модели (LLM + embedding) — не коммитятся
   books/
     DM2024.pdf            # Исходный учебник
 ```
@@ -148,8 +140,6 @@ BM25 на объединённом корпусе: `{заголовок} {клю
 Два источника с приоритетом:
 1. **Таблицы ключевых терминов** — авторские термины из начала разделов учебника
 2. **Предметный указатель** — парсинг последних 50 страниц PDF с привязкой к секциям
-
-Красный текст и частотный анализ **удалены** — они производили слишком много шума.
 
 ### RAG-чат
 
@@ -209,7 +199,7 @@ curl -X POST http://localhost:8000/api/simulator/validate \
 - Индекс секций: ~200KB
 - LLM модель: ~2-4GB (GGUF)
 - Embedding модель: ~45MB (GGUF)
-- Docker образ: ~500MB (без PyTorch)
+- Docker образ: ~500MB (без PyTorch, без моделей)
 
 ## Ограничения
 

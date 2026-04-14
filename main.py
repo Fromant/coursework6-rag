@@ -369,7 +369,6 @@ def _cache_set(key: str, value: dict):
 class ChatRequest(BaseModel):
     message: str
     top_k: int = 5
-    history: Optional[list] = None  # Optional chat history
 
 
 @app.post("/api/chat")
