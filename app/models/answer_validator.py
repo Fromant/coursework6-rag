@@ -97,7 +97,7 @@ class AnswerValidator:
 
     def _get_embedding(self, text: str) -> List[float]:
         """Get embedding vector for a text using the GGUF model."""
-        result = self.model.create_embedding(prompt=text)
+        result = self.model.create_embedding(input=text)
         # llama-cpp-python returns {"data": [{"embedding": [...], "index": 0}]}
         if "data" in result:
             return result["data"][0]["embedding"]
