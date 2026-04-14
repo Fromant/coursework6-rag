@@ -167,8 +167,7 @@ class AnswerValidator:
 
 
 def initialize_validator():
-    """Initialize the validator (lazy — model loaded on first use)."""
+    """Initialize the validator (call during app startup)."""
     validator = AnswerValidator()
-    # Don't load model during startup — defer to first validation request
-    print(f"Answer validator initialized (model '{validator.model_name}' loaded on first use)")
+    validator.load_model()
     return validator

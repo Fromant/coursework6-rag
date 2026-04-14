@@ -7,21 +7,29 @@ graph TB
     subgraph "Клиентский слой"
         Browser[Браузер]
         SearchUI[index.html<br/>Поиск]
+        ChatUI[chat.html<br/>Чат]
         SimUI[simulator.html<br/>Тренажёр]
     end
 
     subgraph "Backend - FastAPI (main.py)"
         API[FastAPI Application]
         SearchEndpoint[POST /api/search]
+        ChatEndpoint[POST /api/chat]
         SimNextEndpoint[POST /api/simulator/next]
         SimValidateEndpoint[POST /api/simulator/validate]
         PagesEndpoint[GET /api/pages/:num]
         ImagesEndpoint[GET /data/pages/:filename]
+        ChatCache[In-Memory Cache<br/>TTL 1h, 256 entries]
     end
 
     subgraph "Поисковый модуль (app/search/)"
         BM25[BM25 Search Engine<br/>simple_search.py]
         IndexLoader[Index Loader<br/>load_index]
+    end
+
+    subgraph "Модуль чата (app/chat/)"
+        RAGEngine[RAG Chat Engine<br/>rag_engine.py]
+        LLM[LLama GGUF Model<br/>llama-cpp-python]
     end
 
     subgraph "Модуль валидации (app/models/)"
@@ -45,14 +53,21 @@ graph TB
         PageImages[pages/*.png<br/>Изображения страниц]
     end
 
+    subgraph "Модели (models/)"
+        GGUFModel[gemma-4-E2B-it-Q4_0.gguf<br/>LLM модель]
+        HFCache[~/.cache/huggingface/<br/>Sentence Transformers]
+    end
+
     subgraph "Внешние ресурсы"
         PDF[books/DM2024.pdf<br/>Учебник]
     end
 
     %% Client to Backend
     Browser --> SearchUI
+    Browser --> ChatUI
     Browser --> SimUI
     SearchUI --> SearchEndpoint
+    ChatUI --> ChatEndpoint
     SimUI --> SimNextEndpoint
     SimUI --> SimValidateEndpoint
     SearchUI --> PagesEndpoint
@@ -60,12 +75,15 @@ graph TB
 
     %% Backend to Modules
     API --> SearchEndpoint
+    API --> ChatEndpoint
     API --> SimNextEndpoint
     API --> SimValidateEndpoint
     API --> PagesEndpoint
     API --> ImagesEndpoint
 
     SearchEndpoint --> BM25
+    ChatEndpoint --> ChatCache
+    ChatEndpoint --> RAGEngine
     SimNextEndpoint --> SectionIndex
     SimValidateEndpoint --> Validator
     PagesEndpoint --> PageImages
@@ -75,8 +93,14 @@ graph TB
     BM25 --> IndexLoader
     IndexLoader --> SectionIndex
 
+    %% Chat Module
+    RAGEngine --> LLM
+    RAGEngine --> BM25
+    LLM --> GGUFModel
+
     %% Validator Module
     Validator --> SentenceTransformer
+    SentenceTransformer --> HFCache
 
     %% Build Pipeline
     BuildScript --> PDFExtractor
@@ -179,15 +203,19 @@ graph LR
 ```mermaid
 graph TB
     subgraph "frontend/"
-        Templates[templates/<br/>├── index.html<br/>└── simulator.html]
+        Templates[templates/<br/>├── index.html<br/>├── chat.html<br/>└── simulator.html]
     end
 
     subgraph "backend/"
-        Main[main.py<br/>FastAPI приложение]
+        Main[main.py<br/>FastAPI приложение<br/>+ in-memory cache]
     end
 
     subgraph "app/search/"
         Search[simple_search.py<br/>BM25 поиск]
+    end
+
+    subgraph "app/chat/"
+        Chat[rag_engine.py<br/>RAG чат с LLM]
     end
 
     subgraph "app/models/"
@@ -206,12 +234,17 @@ graph TB
         Pages[pages/*.png]
     end
 
+    subgraph "models/"
+        GGUF[gemma-4-E2B-it-Q4_0.gguf]
+    end
+
     subgraph "scripts/"
         Build[build_keywords.py]
     end
 
     Templates --> Main
     Main --> Search
+    Main --> Chat
     Main --> Validator
     Build --> PDFKeywords
     Build --> QuestionGen
@@ -219,6 +252,8 @@ graph TB
     Build --> TextCleaner
     Build --> Index
     Search --> Index
+    Chat --> Index
+    Chat --> Search
     Validator --> Index
 
 ```
@@ -242,6 +277,11 @@ graph LR
         PyMuPDF[PyMuPDF]
     end
 
+    subgraph "LLM"
+        LlamaCpp[llama-cpp-python]
+        GGUF[GGUF models]
+    end
+
     subgraph "ML/NLP"
         SentenceTransformers[sentence-transformers]
         Torch[PyTorch]
@@ -249,6 +289,7 @@ graph LR
 
     subgraph "Frontend"
         HTML[HTML/CSS/JS]
+        KaTeX[KaTeX]
     end
 
     subgraph "Инфраструктура"

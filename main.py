@@ -2,7 +2,6 @@ import random
 import os
 import hashlib
 import time
-import threading
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, Request, HTTPException
@@ -25,7 +24,6 @@ sections_index = []
 answer_validator = None
 rag_chat_engine = None
 total_pages = 0
-_model_loaded = False  # True once model is fully warmed up
 
 # Simple in-memory chat cache: key -> (response, timestamp)
 # Max entries and TTL to avoid unbounded growth
@@ -78,12 +76,12 @@ async def startup_event():
     search_engine = create_search_engine(sections_index)
     print("Search engine ready!")
 
-    # Initialize answer validator with semantic similarity (lazy model loading)
-    print("Initializing answer validator...")
+    # Initialize answer validator with semantic similarity
+    print("Loading answer validator model...")
     answer_validator = initialize_validator()
-    print("Answer validator initialized (model loads on first use)")
+    print("Answer validator ready!")
 
-    # Initialize RAG chat engine in background — don't block startup
+    # Initialize RAG chat engine (optional - only if model is available)
     model_path = os.environ.get("LLM_MODEL_PATH", "/models/gemma-4-E2B-it-Q4_0.gguf")
     if os.path.exists(model_path):
         try:
@@ -94,23 +92,8 @@ async def startup_event():
                 n_ctx=8192,
                 n_threads=int(os.environ.get("LLM_THREADS", "16")),
             )
-            # Warm up the model in background (load into RAM, cache first tokens)
-            def _warmup():
-                global _model_loaded
-                try:
-                    rag_chat_engine.load_model()
-                    # Quick warm-up generation
-                    rag_chat_engine.model.create_chat_completion(
-                        messages=[{"role": "user", "content": "."}],
-                        max_tokens=1, temperature=0,
-                    )
-                    _model_loaded = True
-                    print(f"RAG chat engine warmed up! (model: {os.path.basename(model_path)})")
-                except Exception as e:
-                    print(f"Warning: RAG chat engine warmup failed: {e}")
-
-            threading.Thread(target=_warmup, daemon=True).start()
-            print(f"RAG chat engine created, warming up in background... (model: {os.path.basename(model_path)})")
+            rag_chat_engine.load_model()
+            print(f"RAG chat engine ready! (model: {os.path.basename(model_path)})")
         except Exception as e:
             print(f"Warning: RAG chat engine failed to load: {e}")
             rag_chat_engine = None
@@ -448,7 +431,6 @@ async def chat(request: ChatRequest):
             'context_sections': context_sections,
             'generation_time': 0,
             'model': 'fallback',
-            'model_ready': False,
         }
         _cache_set(cache_key, response_data)
         return JSONResponse(response_data)
@@ -459,7 +441,6 @@ async def chat(request: ChatRequest):
             query=request.message,
             top_k=request.top_k,
         )
-        result['model_ready'] = _model_loaded
         _cache_set(cache_key, result)
         return JSONResponse(result)
     except Exception as e:
