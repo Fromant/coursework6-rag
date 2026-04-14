@@ -5,17 +5,18 @@
 ## Возможности
 
 - **Поиск по учебнику** — BM25 полнотекстовый поиск по содержимому секций. Результаты ведут на точную страницу, где найдены ключевые слова.
-- **RAG-чат** — задавайте вопросы на естественном языке, получайте ответы с цитатами из учебника и ссылками на страницы. Ответы кэшируются для повторных запросов.
+- **RAG-чат** — задавайте вопросы на естественном языке, получайте ответы с цитатами из учебника и ссылками на страницы. **Токены генерируются в реальном времени** (как в ChatGPT), можно остановить генерацию.
 - **Тренажёр/Quiz** — режим проверки знаний с тремя типами вопросов на секцию. Семантическая валидация ответов через GGUF embedding-модель.
 - **Умные ключевые слова** — извлечение из таблиц ключевых терминов учебника и предметного указателя.
 - **Просмотр страниц** — PNG-изображения страниц учебника с навигацией.
+- **Навигация по разделам** — введите номер раздела (например, `3.4.5` или `3.4`) и перейдите к нужной странице.
 
 ## Требования
 
 - Docker и Docker Compose
 - PDF-учебник (`books/DM2024.pdf`)
 - CPU-only
-- ~2.5GB RAM (без LLM) / ~5GB RAM (с LLM)
+- ~2.5GB RAM (с LLM)
 - ~500MB disk space
 
 ## Быстрый старт
@@ -26,16 +27,16 @@
 
 ```bash
 mkdir -p books
-# Скопировать PDF → books/DM2024.pdf
+# Скопировать PDF -> books/DM2024.pdf
 ```
 
 Скачать GGUF-модели в папку `models/`:
 
-**LLM для чата** (одна из):
-- [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/gemma-4-E2B-it-GGUF) (~2GB, рекомендуется)
-- [`gemma-4-E4B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/gemma-4-E4B-it-GGUF) (~4GB)
+**LLM для чата**:
+- [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/gemma-4-E2B-it-GGUF) (~3GB)
+- [`gemma-4-E4B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/gemma-4-E4B-it-GGUF) (~5GB)
 
-**Embedding для валидации ответов** (обязательно):
+**Embedding для валидации ответов**:
 - [`paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf`](https://huggingface.co/bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF) (~45MB)
 
 ```bash
@@ -82,8 +83,10 @@ docker compose up --build -d
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.json
+python scripts/build.py --pdf books/DM2024.pdf
 ```
+
+Данные будут созданы в папке `data/`.
 
 ## Без моделей
 
@@ -91,39 +94,48 @@ python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.jso
 
 Без embedding-модели тренажёр не запустится — валидация ответов требует GGUF embedding.
 
-## Кэширование чата
+## Навигация по разделам
 
-Повторные запросы к чату возвращают результат мгновенно (TTL 1 час, до 256 записей). Кэш сбрасывается при перезапуске сервера.
+В поиске можно ввести номер раздела:
+- `3` — перейти к первому разделу главы 3
+- `3.4` — перейти к первому подразделу 3.4
+- `3.4.5` — перейти точно к разделу 3.4.5
+
+Или используйте URL: `/section/3.4.5`
 
 ## Структура проекта
 
 ```
 coursework6-uxui/
-  main.py                    # FastAPI приложение
-  docker-compose.yml         # Docker Compose конфигурация
-  Dockerfile                 # Multi-stage: build index → runtime
-  .env.example               # Пример конфигурации моделей
-  build_keywords.py          # Скрипт генерации индекса
-  app/
-    search/
-      simple_search.py   # BM25 поиск с ранжированием по страницам
-    chat/
-      rag_engine.py      # RAG чат с LLM (llama-cpp-python)
-    processors/
-      pdf_keyword_extractor.py       # Извлечение ключевых слов (предметный указатель)
-      key_terms_table_parser.py      # Парсинг таблиц ключевых терминов
-      question_template_generator.py # Генерация вопросов для тренажёра
-      text_cleaner.py                # Очистка текста от артефактов PDF
-    models/
-      answer_validator.py  # Семантическая проверка ответов (GGUF embeddings)
-  templates/
-    index.html             # UI поиска
-    chat.html              # UI RAG-чата (KaTeX + markdown)
-    simulator.html         # UI тренажёра
-  models/                  # GGUF модели (LLM + embedding) — не коммитятся
-  books/
-    DM2024.pdf            # Исходный учебник
+├── main.py                 # FastAPI приложение
+├── docker-compose.yml       # Docker Compose конфигурация
+├── Dockerfile              # Multi-stage: build index → runtime
+├── .env.example            # Пример конфигурации моделей
+├── app/
+│   ├── search/
+│   │   └── simple_search.py   # BM25 поиск
+│   ├── chat/
+│   │   └── rag_engine.py      # RAG чат с LLM (llama-cpp-python)
+│   ├── processors/
+│   │   ├── pdf_keyword_extractor.py
+│   │   ├── key_terms_table_parser.py
+│   │   ├── question_template_generator.py
+│   │   └── text_cleaner.py
+│   └── models/
+│       └── answer_validator.py
+├── scripts/
+│   └── build.py            # Скрипт генерации индекса и страниц
+├── templates/
+│   ├── index.html          # UI поиска
+│   ├── chat.html          # UI RAG-чата (KaTeX + markdown)
+│   └── simulator.html      # UI тренажёра
+├── models/                 # GGUF модели (LLM + embedding)
+├── books/
+│   └── DM2024.pdf         # Исходный учебник
+└── data/                   # Сгенерированные данные (в Docker)
 ```
+
+**Примечание:** Папка `data/` генерируется при сборке Docker и не хранится в репозитории.
 
 ## Архитектура
 
@@ -133,7 +145,7 @@ BM25 на объединённом корпусе: `{заголовок} {клю
 - Полное совпадение фразы в заголовке — ×2 бонус
 - Частичное совпадение слов заголовка — пропорциональный бонус
 - Подсекции ранжируются выше родительских разделов (специфичность)
-- Результат указывает на конкретную страницу внутри секции, где встречаются термины запроса
+- Результат указывает на конкретную страницу внутри секции
 
 ### Ключевые слова
 
@@ -145,9 +157,9 @@ BM25 на объединённом корпусе: `{заголовок} {клю
 
 1. BM25 находит релевантные разделы по запросу
 2. Текст разделов передаётся в локальную LLM (GGUF, llama-cpp-python)
-3. LLM генерирует ответ с использованием контекста учебника
-4. Ответ рендерится с KaTeX (формулы) и markdown (списки, заголовки)
-5. Ответ кэшируется — повторный запрос возвращается мгновенно
+3. **Токены генерируются в реальном времени** (SSE streaming)
+4. LLM генерирует ответ с использованием контекста учебника
+5. Ответ рендерится с KaTeX (формулы) и markdown (списки, заголовки)
 
 ### Валидация ответов
 
@@ -160,8 +172,6 @@ BM25 на объединённом корпусе: `{заголовок} {клю
 - **Свойства** — «Какие свойства/шаги/утверждения у X?»
 - **Контекст** — «Где применяется/Как связано X с другими понятиями?»
 
-Все вопросы уникальны в пределах секции и между секциями.
-
 ## API
 
 ### Поиск
@@ -172,12 +182,28 @@ curl -X POST http://localhost:8000/api/search \
   -d '{"query":"графы", "top_k": 3}'
 ```
 
-### RAG-чат
+### RAG-чат (streaming)
+
+```bash
+curl -X POST http://localhost:8000/api/chat/stream \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -d '{"message":"Что такое бинарное отношение?", "top_k": 5}'
+```
+
+### RAG-чат (обычный)
 
 ```bash
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{"message":"Что такое бинарное отношение?", "top_k": 5}'
+```
+
+### Навигация к разделу
+
+```bash
+# Перенаправляет на /?page={номер_страницы}
+curl http://localhost:8000/section/3.4.5
 ```
 
 ### Тренажёр
@@ -203,6 +229,6 @@ curl -X POST http://localhost:8000/api/simulator/validate \
 
 ## Ограничения
 
-- LLM работает на CPU, ответ занимает 10-30 секунд
+- LLM работает на CPU, скорость генерации зависит от модели и железа
 - Качество чата зависит от релевантности найденных разделов
 - Всё работает офлайн, без внешних API

@@ -224,6 +224,15 @@
             cursor: not-allowed;
         }
 
+        .stop-btn {
+            background: #e74c3c;
+            margin-left: 0.5rem;
+        }
+
+        .stop-btn:hover {
+            background: #c0392b;
+        }
+
         .typing-indicator {
             display: none;
             padding: 0.5rem 1rem;
@@ -451,10 +460,11 @@
             <span>Думаю...</span>
         </div>
 
-        <div class="input-area">
-            <textarea id="messageInput" placeholder="Задайте вопрос по учебнику..." rows="1" onkeydown="handleKeyDown(event)"></textarea>
-            <button class="send-btn" id="sendBtn" onclick="sendMessage()">➤</button>
-        </div>
+    <div class="input-area">
+        <textarea id="messageInput" placeholder="Задайте вопрос по учебнику..." rows="1" onkeydown="handleKeyDown(event)"></textarea>
+        <button class="send-btn" id="sendBtn" onclick="sendMessage()">➤</button>
+        <button class="send-btn stop-btn" id="stopBtn" onclick="stopGeneration()" style="display: none;">■</button>
+    </div>
     </div>
 
     <div class="lightbox" id="lightbox">
@@ -466,13 +476,16 @@
         const messagesContainer = document.getElementById('messages');
         const messageInput = document.getElementById('messageInput');
         const sendBtn = document.getElementById('sendBtn');
+        const stopBtn = document.getElementById('stopBtn');
         const typingIndicator = document.getElementById('typingIndicator');
         const welcomeScreen = document.getElementById('welcomeScreen');
         const lightbox = document.getElementById('lightbox');
         const lightboxImg = document.getElementById('lightboxImg');
 
         let isProcessing = false;
-        let chatHistory = [];
+        let currentStreamId = null;
+        let currentEventSource = null;
+        let currentBotMessageDiv = null;
 
         messageInput.addEventListener('input', autoResizeTextarea);
 
@@ -510,54 +523,168 @@
             const message = messageInput.value.trim();
             if (!message || isProcessing) return;
 
-            // Hide welcome screen
             if (welcomeScreen) {
                 welcomeScreen.style.display = 'none';
             }
 
-            // Add user message
             addMessage('user', message);
-
-            // Clear input
             messageInput.value = '';
             messageInput.style.height = 'auto';
 
-            // Show typing indicator
             isProcessing = true;
-            sendBtn.disabled = true;
+            sendBtn.style.display = 'none';
+            stopBtn.style.display = 'flex';
             typingIndicator.classList.add('visible');
 
+            currentBotMessageDiv = createBotMessageDiv();
+            let fullResponse = '';
+            let contextSections = [];
+            let model = 'unknown';
+            let generationTime = 0;
+
             try {
-                const response = await fetch('/api/chat', {
+                const response = await fetch('/api/chat/stream', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        message: message,
-                        top_k: 5,
-                    })
+                    body: JSON.stringify({message, top_k: 5})
                 });
 
                 if (!response.ok) {
                     throw new Error(`HTTP error: ${response.status}`);
                 }
 
-                const data = await response.json();
+                currentStreamId = response.headers.get('X-Stream-ID');
 
-                // Hide typing indicator
-                typingIndicator.classList.remove('visible');
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
 
-                // Add bot message
-                addBotMessage(data);
+                while (true) {
+                    const {done, value} = await reader.read();
+                    if (done) break;
+
+                    buffer += decoder.decode(value, {stream: true});
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        if (!line.startsWith('data: ')) continue;
+                        const data = line.slice(6);
+
+                        if (data.startsWith('[DONE]')) {
+                            try {
+                                const meta = JSON.parse(data.slice(6));
+                                contextSections = meta.context_sections || [];
+                                model = meta.model || 'unknown';
+                                generationTime = meta.generation_time || 0;
+                            } catch (e) {}
+                            continue;
+                        }
+
+                        typingIndicator.classList.remove('visible');
+                        fullResponse += data;
+                        updateBotMessage(currentBotMessageDiv, fullResponse, contextSections, model, generationTime);
+                    }
+                }
+
+                finalizeBotMessage(currentBotMessageDiv, fullResponse, contextSections, model, generationTime);
 
             } catch (error) {
                 console.error('Chat error:', error);
                 typingIndicator.classList.remove('visible');
+                if (currentBotMessageDiv) {
+                    currentBotMessageDiv.remove();
+                }
                 addMessage('bot', 'Произошла ошибка при обработке запроса. Попробуйте ещё раз.');
             } finally {
                 isProcessing = false;
-                sendBtn.disabled = false;
+                currentStreamId = null;
+                currentBotMessageDiv = null;
+                sendBtn.style.display = 'flex';
+                stopBtn.style.display = 'none';
                 messageInput.focus();
             }
+        }
+
+        async function stopGeneration() {
+            if (!currentStreamId) return;
+
+            try {
+                await fetch(`/api/chat/stream/${currentStreamId}`, {method: 'DELETE'});
+            } catch (e) {
+                console.error('Stop error:', e);
+            }
+
+            isProcessing = false;
+            currentStreamId = null;
+            sendBtn.style.display = 'flex';
+            stopBtn.style.display = 'none';
+            typingIndicator.classList.remove('visible');
+        }
+
+        function createBotMessageDiv() {
+            const div = document.createElement('div');
+            div.className = 'message bot';
+
+            const avatar = document.createElement('div');
+            avatar.className = 'avatar';
+            avatar.textContent = '📖';
+
+            const contentDiv = document.createElement('div');
+            contentDiv.className = 'message-content';
+
+            div.appendChild(avatar);
+            div.appendChild(contentDiv);
+            messagesContainer.appendChild(div);
+            scrollToBottom();
+
+            return contentDiv;
+        }
+
+        function updateBotMessage(contentDiv, text, contextSections, model, genTime) {
+            let html = formatMessage(text);
+
+            if (contextSections && contextSections.length > 0) {
+                html += '<div class="context-sections">';
+                html += '<h5>📚 Источники (нажмите для просмотра):</h5>';
+                contextSections.forEach(sec => {
+                    const keywords = sec.keywords ? sec.keywords.slice(0, 3).join(', ') : '';
+                    const keywordHint = keywords ? ` (${keywords})` : '';
+                    html += `<div class="context-section-item" onclick="openInSection(${sec.page}, ${sec.main_page || sec.page})" title="Открыть страницу ${sec.page} в поиске">`;
+                    html += `§${sec.section_num}: ${sec.title}${keywordHint}`;
+                    html += `</div>`;
+                });
+                html += '</div>';
+            }
+
+            contentDiv.innerHTML = html;
+            renderMathInMessage(contentDiv);
+            scrollToBottom();
+        }
+
+        function finalizeBotMessage(contentDiv, text, contextSections, model, genTime) {
+            let html = formatMessage(text);
+
+            if (contextSections && contextSections.length > 0) {
+                html += '<div class="context-sections">';
+                html += '<h5>📚 Источники (нажмите для просмотра):</h5>';
+                contextSections.forEach(sec => {
+                    const keywords = sec.keywords ? sec.keywords.slice(0, 3).join(', ') : '';
+                    const keywordHint = keywords ? ` (${keywords})` : '';
+                    html += `<div class="context-section-item" onclick="openInSection(${sec.page}, ${sec.main_page || sec.page})" title="Открыть страницу ${sec.page} в поиске">`;
+                    html += `§${sec.section_num}: ${sec.title}${keywordHint}`;
+                    html += `</div>`;
+                });
+                html += '</div>';
+            }
+
+            if (model) {
+                html += `<div class="model-info">${model === 'fallback' ? 'Режим поиска' : model} · ${genTime}с</div>`;
+            }
+
+            contentDiv.innerHTML = html;
+            renderMathInMessage(contentDiv);
+            scrollToBottom();
         }
 
         function addMessage(type, content) {
@@ -574,52 +701,6 @@
 
             messageDiv.appendChild(avatar);
             messageDiv.appendChild(contentDiv);
-            messagesContainer.appendChild(messageDiv);
-
-            // Render LaTeX in the new message
-            renderMathInMessage(contentDiv);
-
-            scrollToBottom();
-        }
-
-        function addBotMessage(data) {
-            const messageDiv = document.createElement('div');
-            messageDiv.className = 'message bot';
-
-            const avatar = document.createElement('div');
-            avatar.className = 'avatar';
-            avatar.textContent = '📖';
-
-            const contentDiv = document.createElement('div');
-            contentDiv.className = 'message-content';
-
-            // Format answer
-            let htmlContent = formatMessage(data.answer);
-
-            // Add context sections if available
-            if (data.context_sections && data.context_sections.length > 0) {
-                htmlContent += '<div class="context-sections">';
-                htmlContent += '<h5>📚 Источники (нажмите для просмотра):</h5>';
-                data.context_sections.forEach(sec => {
-                    const keywords = sec.keywords ? sec.keywords.slice(0, 3).join(', ') : '';
-                    const keywordHint = keywords ? ` (${keywords})` : '';
-                    htmlContent += `<div class="context-section-item" onclick="openInSection(${sec.page}, ${sec.main_page || sec.page})" title="Открыть страницу ${sec.page} в поиске">`;
-                    htmlContent += `§${sec.section_num}: ${sec.title}${keywordHint}`;
-                    htmlContent += `</div>`;
-                });
-                htmlContent += '</div>';
-            }
-
-            // Add model info
-            if (data.model) {
-                htmlContent += `<div class="model-info">${data.model === 'fallback' ? 'Режим поиска' : data.model} · ${data.generation_time}с</div>`;
-            }
-
-            contentDiv.innerHTML = htmlContent;
-
-            messageDiv.appendChild(avatar);
-            messageDiv.appendChild(contentDiv);
-
             messagesContainer.appendChild(messageDiv);
 
             // Render LaTeX in the new message

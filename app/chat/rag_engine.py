@@ -11,8 +11,9 @@ Supports:
 """
 
 import time
+import uuid
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Generator, AsyncGenerator
 
 from llama_cpp import Llama
 
@@ -237,6 +238,78 @@ class RAGChatEngine:
 
         parts.append("\nРекомендуем обратиться к указанным разделам учебника для получения подробной информации.")
         return "\n".join(parts)
+
+    def generate_answer_stream(
+        self,
+        query: str,
+        top_k: int = 5,
+        max_tokens: int = 2048,
+        temperature: float = 0.4,
+    ) -> Generator[str, None, Dict[str, Any]]:
+        """
+        Generate an answer with streaming token yield.
+
+        Yields tokens as they are generated, then returns metadata dict.
+
+        Args:
+            query: User's question
+            top_k: Number of sections to retrieve
+            max_tokens: Maximum tokens to generate
+            temperature: Sampling temperature
+
+        Yields:
+            str: Tokens as they are generated
+
+        Returns:
+            Dict with 'context_sections', 'generation_time', 'model'
+        """
+        if not self.model:
+            self.load_model()
+
+        start_time = time.time()
+
+        context_sections = self.retrieve_context(query, top_k=top_k)
+        prompt = self.build_prompt(query, context_sections)
+
+        try:
+            stream = self.model.create_chat_completion(
+                messages=[
+                    {"role": "system", "content": self.SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stop=["</s>", "<|end|>", "<|eot_id|>"],
+                stream=True,
+            )
+
+            full_response = ""
+            for chunk in stream:
+                token = chunk['choices'][0]['delta'].get('content', '')
+                if token:
+                    full_response += token
+                    yield token
+
+        except Exception as e:
+            print(f"LLM streaming error: {e}")
+            yield self._fallback_answer(query, context_sections)
+            return
+
+        generation_time = time.time() - start_time
+
+        return {
+            'context_sections': [
+                {
+                    'section_num': s['section_num'],
+                    'title': s['title'],
+                    'page': s['page'],
+                    'keywords': s.get('keywords', [])[:8],
+                }
+                for s in context_sections
+            ],
+            'generation_time': round(generation_time, 2),
+            'model': Path(self.model_path).stem,
+        }
 
     def __del__(self):
         """Clean up model on deletion."""

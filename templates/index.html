@@ -113,6 +113,15 @@
         .jump-box button:hover {
             background: #2980b9;
         }
+
+        .jump-box.section-box {
+            border-bottom: none;
+        }
+
+        .section-box input {
+            width: 60px;
+            font-family: monospace;
+        }
         
         .results-list {
             flex: 1;
@@ -359,6 +368,11 @@
             <div class="search-box">
                 <input type="text" id="searchInput" placeholder="Поиск по учебнику..." autofocus>
             </div>
+            <div class="jump-box section-box">
+                <span style="font-size: 0.85rem; color: #666;">§</span>
+                <input type="text" id="sectionInput" placeholder="3.4.5" onkeydown="handleSectionKeyDown(event)">
+                <button onclick="jumpToSection()">→</button>
+            </div>
             <div class="jump-box">
                 <span style="font-size: 0.85rem; color: #666;">Стр.</span>
                 <input type="number" id="pageInput" placeholder="1" min="1" max="1738">
@@ -417,6 +431,42 @@
         document.getElementById('pageInput').addEventListener('keypress', (e) => {
             if (e.key === 'Enter') jumpToPage();
         });
+
+        document.getElementById('sectionInput').addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') jumpToSection();
+        });
+
+        function handleSectionKeyDown(e) {
+            if (e.key === 'Enter') jumpToSection();
+        }
+
+        async function jumpToSection() {
+            const sectionNum = document.getElementById('sectionInput').value.trim();
+            if (!sectionNum) return;
+
+            try {
+                const response = await fetch(`/section/${encodeURIComponent(sectionNum)}`, {
+                    redirect: 'follow'
+                });
+
+                if (response.ok) {
+                    const url = response.url;
+                    const pageMatch = url.match(/[?&]page=(\d+)/);
+                    if (pageMatch) {
+                        document.getElementById('pageInput').value = pageMatch[1];
+                        jumpToPage();
+                        return;
+                    }
+                    window.location.href = url;
+                } else {
+                    const data = await response.json().catch(() => ({}));
+                    alert(data.detail || `Раздел "${sectionNum}" не найден`);
+                }
+            } catch (error) {
+                console.error('Section jump error:', error);
+                alert('Ошибка при переходе к разделу');
+            }
+        }
         
         function jumpToPage() {
             const pageNum = parseInt(document.getElementById('pageInput').value);

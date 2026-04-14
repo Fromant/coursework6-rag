@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Build keywords and questions from PDF.
+Build script: extracts sections, keywords, quiz questions from PDF,
+and exports pages as PNG images.
 
-Extracts sections, keywords from key terms tables and subject index,
-and generates template-based questions.
-
-Runs completely offline - no LLM required!
+Combines functionality of:
+- Section extraction with keyword merging
+- Quiz question generation
+- PDF page export
 
 Usage:
-    python build_keywords.py --pdf books/DM2024.pdf
-    python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.json
+    python scripts/build.py --pdf books/DM2024.pdf
+    python scripts/build.py --pdf books/DM2024.pdf --output data/sections_index.json --pages-dir data/pages
 """
 
 import argparse
@@ -17,9 +18,12 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 import fitz
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.processors.pdf_keyword_extractor import SubjectIndexParser, KeywordMerger
 from app.processors.key_terms_table_parser import KeyTermsTableParser
@@ -38,13 +42,11 @@ class SectionExtractor:
         doc = fitz.open(self.pdf_path)
         print(f"PDF has {len(doc)} pages")
 
-        # Section headers appear at the START of a line in the PDF
         section_pattern = re.compile(
             r'^(\d+\.\d+(?:\.\d+)?)\.?\s+([А-Яа-яёЁA-Z][^\n\r]{2,200})',
             re.MULTILINE
         )
 
-        # First pass: identify TOC/overview pages
         toc_overview_pages = set()
 
         for page_num in range(len(doc)):
@@ -54,12 +56,10 @@ class SectionExtractor:
                 continue
             matches = list(section_pattern.finditer(text))
 
-            # TOC pages: many sections from different units
             if len(matches) > 5:
                 toc_overview_pages.add(page_num)
                 continue
 
-            # Unit overview pages: 2+ subsections of the same unit
             if len(matches) >= 2:
                 unit_prefixes = {}
                 for m in matches:
@@ -73,7 +73,6 @@ class SectionExtractor:
                         toc_overview_pages.add(page_num)
                         break
 
-            # Pages with unit-level (X/Y) headers + subsections
             unit_headers = [m for m in matches
                           if re.search(r'\(\d+/\d+\)', m.group(2))
                           and len(m.group(1).split('.')) <= 2]
@@ -95,11 +94,9 @@ class SectionExtractor:
 
             matches = list(section_pattern.finditer(text))
 
-            # TOC pages: skip entirely
             if page_num in toc_overview_pages and len(matches) > 5:
                 continue
 
-            # Unit overview pages: extract ONLY unit-level headers
             if page_num in toc_overview_pages:
                 unit_headers = [m for m in matches if len(m.group(1).split('.')) == 2]
                 if unit_headers:
@@ -131,7 +128,6 @@ class SectionExtractor:
 
         doc.close()
 
-        # Filter out index-of-names sections
         real_sections = []
         for s in sections:
             title = s['title']
@@ -145,10 +141,8 @@ class SectionExtractor:
                 continue
             real_sections.append(s)
 
-        # Filter out TOC entries (pages < 10)
         content_sections = [s for s in real_sections if s['page'] >= 10]
 
-        # Deduplicate: keep EARLIEST page for each section number
         seen = {}
         for s in content_sections:
             sec_num = s['section_num']
@@ -206,111 +200,113 @@ class SectionExtractor:
         return title[:100]
 
 
-def build_keywords(pdf_path: str, output_path: str):
-    """
-    Build complete index with keywords and template-based questions.
+def export_pages(pdf_path: str, output_dir: str, dpi_scale: float = 2.0):
+    """Export PDF pages as PNG images."""
+    print(f"\n[Export] Converting PDF pages to PNG...")
+    print(f"  Source: {pdf_path}")
+    print(f"  Output: {output_dir}")
+    print(f"  DPI scale: {dpi_scale}x")
 
-    Keyword sources (priority order):
-    1. Key terms tables (авторские ключевые термины)
-    2. Subject index (предметный указатель)
-    """
-    print("=" * 70)
-    print("KEYWORD AND QUESTION EXTRACTION")
-    print("=" * 70)
+    os.makedirs(output_dir, exist_ok=True)
 
-    # Step 1: Extract sections
-    print("\n[1/4] Extracting sections...")
+    pdf = fitz.open(pdf_path)
+    page_count = len(pdf)
+
+    for i in range(page_count):
+        page = pdf[i]
+        pix = page.get_pixmap(matrix=fitz.Matrix(dpi_scale, dpi_scale))
+        out = os.path.join(output_dir, f"page_{i+1:04d}.png")
+        pix.save(out)
+
+        if (i + 1) % 100 == 0:
+            print(f"  Exported {i + 1}/{page_count} pages...")
+
+    pdf.close()
+    print(f"  ✅ Exported {page_count} pages to {output_dir}")
+    return page_count
+
+
+def build_index(pdf_path: str, output_path: str) -> List[Dict[str, Any]]:
+    """Build complete index with keywords and template-based questions."""
+    print("\n[Index] Building sections index...")
+    print(f"  Source: {pdf_path}")
+    print(f"  Output: {output_path}")
+
     section_extractor = SectionExtractor(pdf_path)
     sections = section_extractor.extract_sections()
 
-    # Step 2: Key terms tables
-    print("\n[2/4] Parsing key terms tables...")
+    print("\n  Parsing key terms tables...")
     table_parser = KeyTermsTableParser(pdf_path)
     key_terms = table_parser.extract_all_key_terms()
 
-    # Step 3: Subject index
-    print("\n[3/4] Parsing subject index...")
+    print("  Parsing subject index...")
     subject_parser = SubjectIndexParser(pdf_path)
     subject_index = subject_parser.extract_subject_index()
 
-    # Step 4: Merge keywords
-    print("\n[4/4] Merging keywords...")
+    print("  Merging keywords...")
     sections = KeywordMerger.merge_keywords(
         key_terms=key_terms,
         subject_index=subject_index,
         sections=sections,
     )
 
-    # Generate questions with reference answers
-    print("\nGenerating questions with reference answers...")
+    print("  Generating quiz questions...")
     question_gen = QuestionTemplateGenerator()
 
     doc = fitz.open(pdf_path)
     total_questions = 0
 
     for idx, section in enumerate(sections):
-        page_num = section['page'] - 1  # Convert to 0-based
+        page_num = section['page'] - 1
         page_texts = []
         if 0 <= page_num < len(doc):
-            # Capture up to 5 pages to cover the full section content
             for p in range(page_num, min(page_num + 5, len(doc))):
                 text = doc[p].get_text("text")
                 if text and len(text) > 50:
-                    # Strip page header artifacts
                     text = re.sub(r'\s*\(\d+/\d+\)\s*', ' ', text)
                     text = re.sub(r'^\d+\s*/\s*\d+\s*$', '', text, flags=re.MULTILINE)
                     text = ' '.join(text.split())
                     page_texts.append({
-                        'page': p + 1,  # 1-based
+                        'page': p + 1,
                         'text': text,
                     })
 
-        # Combined text for RAG and questions
         section_text = '\n\n'.join(p['text'] for p in page_texts)[:5000]
-
-        # Store for RAG retrieval
         section["page_text"] = section_text
-        section["page_texts"] = page_texts  # Per-page breakdown for search
+        section["page_texts"] = page_texts
 
         questions = question_gen.generate_questions(section, section_text=section_text, num_questions=3)
         section["quiz_questions"] = questions
         total_questions += len(questions)
 
         if (idx + 1) % 100 == 0:
-            print(f"  Generated questions for {idx + 1}/{len(sections)} sections")
+            print(f"    Generated questions for {idx + 1}/{len(sections)} sections")
 
     doc.close()
-    print(f"  ✅ Generated {total_questions} questions for {len(sections)} sections")
 
-    # Save
-    print(f"\nSaving to {output_path}...")
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump(sections, f, ensure_ascii=False, indent=2)
 
-    # Stats
     with_key_terms = sum(1 for s in sections if s.get('keywords_by_source', {}).get('key_terms', 0) > 0)
     with_subject = sum(1 for s in sections if s.get('keywords_by_source', {}).get('subject_index', 0) > 0)
     no_keywords = sum(1 for s in sections if not s.get('keywords', []))
 
-    print("\n" + "=" * 70)
-    print("✅ KEYWORD AND QUESTION EXTRACTION COMPLETE!")
-    print(f"   Sections: {len(sections)}")
-    print(f"   Keywords sources:")
-    print(f"     - Key terms tables: {with_key_terms}/{len(sections)} sections")
-    print(f"     - Subject index: {with_subject}/{len(sections)} sections")
-    print(f"     - No keywords: {no_keywords}/{len(sections)} sections")
-    print(f"   Quiz questions: {total_questions}")
-    print(f"   File: {output_path}")
-    print("=" * 70)
+    print(f"  ✅ Index built: {len(sections)} sections, {total_questions} questions")
+    print(f"     - Key terms: {with_key_terms}/{len(sections)}")
+    print(f"     - Subject index: {with_subject}/{len(sections)}")
+    print(f"     - No keywords: {no_keywords}/{len(sections)}")
 
     return sections
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build keywords and questions from PDF")
-    parser.add_argument("--pdf", default="books/DM2024.pdf")
-    parser.add_argument("--output", default="data/sections_index.json")
+def main():
+    parser = argparse.ArgumentParser(description="Build index and export pages from PDF")
+    parser.add_argument("--pdf", default="books/DM2024.pdf", help="Path to PDF file")
+    parser.add_argument("--output", default="data/sections_index.json", help="Output path for index JSON")
+    parser.add_argument("--pages-dir", default="data/pages", help="Output directory for PNG pages")
+    parser.add_argument("--index-only", action="store_true", help="Only build index, skip page export")
+    parser.add_argument("--pages-only", action="store_true", help="Only export pages, skip index build")
 
     args = parser.parse_args()
 
@@ -318,4 +314,25 @@ if __name__ == "__main__":
         print(f"❌ PDF not found: {args.pdf}")
         sys.exit(1)
 
-    build_keywords(args.pdf, args.output)
+    print("=" * 70)
+    print("BUILD SCRIPT - PDF to Index & Pages")
+    print("=" * 70)
+    print(f"PDF: {args.pdf}")
+
+    total_start = os.times().elapsed or 0
+
+    if not args.pages_only:
+        build_index(args.pdf, args.output)
+
+    if not args.index_only:
+        export_pages(args.pdf, args.pages_dir)
+
+    print("\n" + "=" * 70)
+    print("✅ BUILD COMPLETE!")
+    print("=" * 70)
+    print(f"  Index: {args.output}")
+    print(f"  Pages: {args.pages_dir}/")
+
+
+if __name__ == "__main__":
+    main()

@@ -187,5 +187,12 @@ class AnswerValidator:
 def initialize_validator(model_path: Optional[str] = None):
     """Initialize the validator (call during app startup)."""
     validator = AnswerValidator(model_path=model_path)
-    validator.load_model()
+    try:
+        validator.load_model()
+    except FileNotFoundError as e:
+        print(f"Warning: {e}. Answer validation will use fallback mode.")
+        return None
+    except Exception as e:
+        print(f"Warning: Failed to load embedding model: {e}. Answer validation will use fallback mode.")
+        return None
     return validator

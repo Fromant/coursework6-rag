@@ -2,10 +2,13 @@ import random
 import os
 import hashlib
 import time
+import uuid
+import asyncio
+import threading
 from pathlib import Path
-from typing import Optional
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from typing import Optional, Dict, Any
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
@@ -26,10 +29,13 @@ rag_chat_engine = None
 total_pages = 0
 
 # Simple in-memory chat cache: key -> (response, timestamp)
-# Max entries and TTL to avoid unbounded growth
 CHAT_CACHE_MAX_ENTRIES = 256
-CHAT_CACHE_TTL_SECONDS = 3600  # 1 hour
+CHAT_CACHE_TTL_SECONDS = 3600
 _chat_cache = {}
+
+# Streaming chat state
+_active_streams: Dict[str, dict] = {}
+_stream_lock = threading.Lock()
 
 
 class SearchRequest(BaseModel):
@@ -76,11 +82,14 @@ async def startup_event():
     search_engine = create_search_engine(sections_index)
     print("Search engine ready!")
 
-    # Initialize answer validator with semantic similarity
+    # Initialize answer validator with semantic similarity (optional)
     print("Loading answer validator model...")
     embedding_model_path = os.environ.get("EMBEDDING_MODEL_PATH", "/models/paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf")
     answer_validator = initialize_validator(embedding_model_path)
-    print("Answer validator ready!")
+    if answer_validator:
+        print("Answer validator ready!")
+    else:
+        print("Answer validator unavailable - will use fallback keyword matching")
 
     # Initialize RAG chat engine (optional - only if model is available)
     model_path = os.environ.get("LLM_MODEL_PATH", "/models/gemma-4-E2B-it-Q4_0.gguf")
@@ -116,6 +125,38 @@ async def simulator_page(request: Request):
 @app.get("/chat", response_class=HTMLResponse)
 async def chat_page(request: Request):
     return templates.TemplateResponse("chat.html", {"request": request})
+
+
+@app.get("/section/{section_num}")
+async def goto_section(section_num: str):
+    """
+    Navigate to a section by number (e.g., '3', '3.4', '3.4.5').
+    Returns redirect to search page centered on the section's page.
+    """
+    if not sections_index:
+        raise HTTPException(status_code=503, detail="Not initialized")
+
+    section_num = section_num.strip()
+
+    # Try exact match first
+    exact = next((s for s in sections_index if s['section_num'] == section_num), None)
+    if exact:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url=f"/?page={exact['page']}", status_code=303)
+
+    # Try prefix match (e.g., '3.4' matches '3.4.1')
+    prefix = section_num + "."
+    matches = [s for s in sections_index if s['section_num'].startswith(prefix)]
+    if matches:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url=f"/?page={matches[0]['page']}", status_code=303)
+
+    # No match found
+    available = [s['section_num'] for s in sections_index[:20]]
+    raise HTTPException(
+        status_code=404,
+        detail=f"Section '{section_num}' not found. Available: {', '.join(available)}..."
+    )
 
 
 @app.get("/data/pages/{filename}")
@@ -326,7 +367,7 @@ async def validate_answer(req: ValidateRequest):
     })
 
 
-# ==================== RAG Chat API ====================
+# ==================== RAG Chat API (Streaming) ====================
 
 
 def _make_cache_key(message: str, top_k: int) -> str:
@@ -358,12 +399,122 @@ def _cache_get(key: str) -> Optional[dict]:
 def _cache_set(key: str, value: dict):
     """Set value in cache, evicting oldest if at capacity."""
     _cache_cleanup()
-    # Evict if at capacity
     if len(_chat_cache) >= CHAT_CACHE_MAX_ENTRIES:
-        # Remove the oldest entry
         oldest_key = min(_chat_cache, key=lambda k: _chat_cache[k][1])
         del _chat_cache[oldest_key]
     _chat_cache[key] = (value, time.time())
+
+
+def _build_fallback_answer(query: str, top_k: int) -> tuple[str, list]:
+    """Build fallback answer from search results."""
+    if not search_engine:
+        return "Поисковая система не инициализирована.", []
+
+    results = search_engine.search(query, top_k=top_k)
+    context_sections = []
+    for r in results:
+        section_data = next(
+            (s for s in sections_index if s.get('section_num') == r.section_num),
+            {}
+        )
+        if section_data:
+            context_sections.append({
+                'section_num': r.section_num,
+                'title': r.title,
+                'page': r.page,
+                'main_page': r.page,
+                'keywords': r.keywords[:8],
+            })
+
+    if context_sections:
+        answer_parts = [f"По вашему вопросу «{query}» найдены следующие разделы:\n"]
+        for sec in context_sections[:5]:
+            answer_parts.append(
+                f"• **{sec['title']}** (§{sec['section_num']}, стр. {sec['page']})"
+            )
+            if sec.get('keywords'):
+                answer_parts.append(f"  Ключевые термины: {', '.join(sec['keywords'][:5])}")
+        answer_parts.append("\nРекомендуем обратиться к этим разделам учебника.")
+        return "\n".join(answer_parts), context_sections
+
+    return "К сожалению, не удалось найти информацию по вашему вопросу.", []
+
+
+def _stream_chat_generator(stream_id: str, query: str, top_k: int):
+    """Generate streaming response for chat."""
+    global rag_chat_engine, _active_streams
+
+    with _stream_lock:
+        _active_streams[stream_id] = {'done': False, 'cancelled': False}
+
+    try:
+        if not rag_chat_engine:
+            answer, context_sections = _build_fallback_answer(query, top_k)
+            for chunk in [answer]:
+                with _stream_lock:
+                    if _active_streams.get(stream_id, {}).get('cancelled'):
+                        return
+                yield f"data: {chunk}\n\n"
+
+            metadata = {
+                'context_sections': context_sections,
+                'generation_time': 0,
+                'model': 'fallback',
+            }
+            yield f"data: [DONE]{metadata}\n\n"
+            return
+
+        start_time = time.time()
+
+        try:
+            for token in rag_chat_engine.generate_answer_stream(
+                query=query,
+                top_k=top_k,
+            ):
+                with _stream_lock:
+                    if _active_streams.get(stream_id, {}).get('cancelled'):
+                        return
+                yield f"data: {token}\n\n"
+
+        except Exception as e:
+            print(f"LLM streaming error: {e}")
+            answer, context_sections = _build_fallback_answer(query, top_k)
+            for chunk in [answer]:
+                yield f"data: {chunk}\n\n"
+            metadata = {
+                'context_sections': context_sections,
+                'generation_time': 0,
+                'model': 'fallback',
+                'error': str(e),
+            }
+            yield f"data: [DONE]{metadata}\n\n"
+            return
+
+        generation_time = time.time() - start_time
+        context_sections = []
+        if rag_chat_engine and rag_chat_engine.sections_index:
+            results = rag_chat_engine.retrieve_context(query, top_k=top_k)
+            context_sections = [
+                {
+                    'section_num': s['section_num'],
+                    'title': s['title'],
+                    'page': s['page'],
+                    'keywords': s.get('keywords', [])[:8],
+                }
+                for s in results
+            ]
+
+        metadata = {
+            'context_sections': context_sections,
+            'generation_time': round(generation_time, 2),
+            'model': os.path.basename(rag_chat_engine.model_path) if rag_chat_engine else 'unknown',
+        }
+        yield f"data: [DONE]{metadata}\n\n"
+
+    finally:
+        with _stream_lock:
+            if stream_id in _active_streams:
+                _active_streams[stream_id]['done'] = True
 
 
 class ChatRequest(BaseModel):
@@ -371,61 +522,65 @@ class ChatRequest(BaseModel):
     top_k: int = 5
 
 
-@app.post("/api/chat")
-async def chat(request: ChatRequest):
+@app.post("/api/chat/stream")
+async def chat_stream(request: ChatRequest):
     """
-    RAG chat endpoint.
+    Streaming RAG chat endpoint.
 
-    Retrieves relevant textbook sections using BM25, then generates
-    an answer using a local LLM. If LLM is not available, uses fallback.
+    Uses SSE (Server-Sent Events) to stream tokens as they're generated.
+    Clients can stop the stream by calling DELETE /api/chat/stream/{stream_id}.
     """
     global rag_chat_engine
 
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Empty message")
 
-    # Check cache
     cache_key = _make_cache_key(request.message, request.top_k)
     cached = _cache_get(cache_key)
     if cached is not None:
         return JSONResponse(cached)
 
-    # If chat engine is not available, use fallback
+    stream_id = str(uuid.uuid4())[:8]
+
+    return StreamingResponse(
+        _stream_chat_generator(stream_id, request.message, request.top_k),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Stream-ID": stream_id,
+        }
+    )
+
+
+@app.delete("/api/chat/stream/{stream_id}")
+async def stop_stream(stream_id: str):
+    """Stop a streaming chat request."""
+    with _stream_lock:
+        if stream_id in _active_streams:
+            _active_streams[stream_id]['cancelled'] = True
+            return JSONResponse({"status": "cancelled"})
+    return JSONResponse({"status": "not_found"})
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    """
+    Non-streaming RAG chat endpoint (for backwards compatibility).
+    Returns full response after generation completes.
+    """
+    global rag_chat_engine
+
+    if not request.message.strip():
+        raise HTTPException(status_code=400, detail="Empty message")
+
+    cache_key = _make_cache_key(request.message, request.top_k)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
+
     if not rag_chat_engine:
-        # Fallback: just return search results
-        if not search_engine:
-            raise HTTPException(status_code=503, detail="Search engine not initialized")
-
-        results = search_engine.search(request.message, top_k=request.top_k)
-        context_sections = []
-        for r in results:
-            section_data = next(
-                (s for s in sections_index if s.get('section_num') == r.section_num),
-                {}
-            )
-            if section_data:
-                context_sections.append({
-                    'section_num': r.section_num,
-                    'title': r.title,
-                    'page': r.page,
-                    'main_page': r.page,
-                    'keywords': r.keywords[:8],
-                })
-
-        # Build fallback answer
-        if context_sections:
-            answer_parts = [f"По вашему вопросу «{request.message}» найдены следующие разделы:\n"]
-            for sec in context_sections[:5]:
-                answer_parts.append(
-                    f"• **{sec['title']}** (§{sec['section_num']}, стр. {sec['page']})"
-                )
-                if sec.get('keywords'):
-                    answer_parts.append(f"  Ключевые термины: {', '.join(sec['keywords'][:5])}")
-            answer_parts.append("\nРекомендуем обратиться к этим разделам учебника для получения подробной информации.")
-            answer = "\n".join(answer_parts)
-        else:
-            answer = "К сожалению, не удалось найти информацию по вашему вопросу. Попробуйте переформулировать вопрос."
-
+        answer, context_sections = _build_fallback_answer(request.message, request.top_k)
         response_data = {
             'answer': answer,
             'context_sections': context_sections,
@@ -435,7 +590,6 @@ async def chat(request: ChatRequest):
         _cache_set(cache_key, response_data)
         return JSONResponse(response_data)
 
-    # Use RAG chat engine
     try:
         result = rag_chat_engine.generate_answer(
             query=request.message,
