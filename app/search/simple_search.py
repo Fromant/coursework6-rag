@@ -13,22 +13,57 @@ class SearchResult:
         self.keywords = keywords
 
 
+# Russian suffixes for basic stemming
+# Strips common endings to normalize word forms
+_RUSSIAN_SUFFIXES = [
+    # Noun/adjective endings
+    'ия', 'ие', 'ый', 'ой', 'ая', 'ое', 'ые', 'ые',
+    'ого', 'его', 'ому', 'ему', 'ыми', 'ими',
+    'ами', 'ями', 'ах', 'ях', 'ам', 'ям',
+    'ов', 'ев', 'ей', 'ий', 'ой',
+    # Verb endings
+    'ть', 'ться', 'ется', 'ются', 'ет', 'ют',
+    'ет', 'ит', 'им', 'ите', 'ат', 'ят',
+    # Plural/general
+    'ами', 'иями', 'ей', 'ов',
+    # Common case endings (3+ chars to avoid over-stemming)
+    'ого', 'ему', 'ыми', 'ими',
+    'ами', 'ями',
+]
+
+# Minimum stem length to avoid over-stemming
+_MIN_STEM = 3
+
+
+def _stem_word(word: str) -> str:
+    """Simple Russian stemmer — strips common suffixes."""
+    if len(word) <= _MIN_STEM + 2:
+        return word
+    word_lower = word.lower()
+    for suffix in _RUSSIAN_SUFFIXES:
+        if word_lower.endswith(suffix):
+            stem = word_lower[:-len(suffix)]
+            if len(stem) >= _MIN_STEM:
+                return stem
+    return word_lower
+
+
+def _tokenize(text: str) -> List[str]:
+    """Tokenize text into stemmed words."""
+    words = re.findall(r'[А-Яа-яёЁA-Za-z]{3,}', text.lower())
+    return [_stem_word(w) for w in words]
+
+
 class BM25Search:
     """
-    BM25 search combining all content sources into a single corpus.
+    BM25 search with Russian stemming and keyword boosting.
 
-    Each section's corpus document is: "{title} {keywords} {page_text}"
-    This ensures title, keywords, and page content all contribute to BM25 IDF.
-
-    Additional boosts:
-    - Title exact phrase match: 2x multiplier
-    - Title word overlap: proportional bonus
+    Corpus: {title} {keywords} {page_text} per section.
+    Boosts: title phrase match (3x), keyword overlap (0.8x), subsection (0.15x).
     """
 
     def __init__(self, sections: List[Dict[str, Any]]):
         self.sections = sections
-
-        # Build combined corpus: title + keywords + page_text
         self.corpus = []
         for s in sections:
             parts = [
@@ -37,36 +72,28 @@ class BM25Search:
                 s.get('page_text', ''),
             ]
             self.corpus.append(' '.join(parts))
-
         self._build_index()
 
     def _build_index(self):
         from rank_bm25 import BM25Okapi
-
-        tokenized = [self._tokenize(text) for text in self.corpus]
+        tokenized = [_tokenize(text) for text in self.corpus]
         self.bm25 = BM25Okapi(tokenized)
-        print(f"BM25 index built on combined corpus ({len(self.sections)} docs)")
+        print(f"BM25 index built on stemmed corpus ({len(self.sections)} docs)")
 
-    def _tokenize(self, text: str) -> List[str]:
-        return re.findall(r'\b\w+\b', text.lower())
-
-    def _find_best_page(self, section: Dict[str, Any], query_tokens: List[str]) -> int:
-        """
-        Find the page within a section where query terms appear most prominently.
-
-        Falls back to section['page'] if no per-page text is available.
-        """
+    def _find_best_page(self, section: Dict[str, Any], query_stems: List[str]) -> int:
+        """Find the page within a section where query terms appear most."""
         page_texts = section.get('page_texts', [])
         if not page_texts:
             return section['page']
 
-        # Count query token matches per page
         best_score = -1
         best_page = section['page']
 
         for pt in page_texts:
             text_lower = pt['text'].lower()
-            score = sum(1 for qt in query_tokens if qt in text_lower)
+            # Tokenize and stem the page text for matching
+            page_stems = set(_tokenize(text_lower))
+            score = sum(1 for qs in query_stems if qs in page_stems)
             if score > best_score:
                 best_score = score
                 best_page = pt['page']
@@ -74,49 +101,51 @@ class BM25Search:
         return best_page
 
     def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
-        query_tokens = self._tokenize(query)
+        query_stems = _tokenize(query)
 
-        if not query_tokens:
+        if not query_stems:
             return []
 
-        # Primary BM25 scores from combined corpus
-        bm25_scores = self.bm25.get_scores(query_tokens)
+        bm25_scores = self.bm25.get_scores(query_stems)
 
-        # Title exact phrase match bonus
         query_lower = query.lower().strip()
         bonuses = np.zeros(len(self.sections))
+        max_bm25 = bm25_scores.max() if bm25_scores.max() > 0 else 1.0
+
         for i, s in enumerate(self.sections):
             t = s.get('title', '').lower()
+            t_stems = set(_tokenize(t))
+
+            # Full phrase match in title (case-insensitive)
             if query_lower in t:
-                # Full phrase match in title: strong signal
-                bonuses[i] = max(bm25_scores.max() * 2.0, 2.0)
+                bonuses[i] = max_bm25 * 3.0
             else:
-                # Partial word match in title
-                title_words = set(self._tokenize(t))
-                query_word_overlap = sum(1 for qt in query_tokens if qt in title_words)
+                # Stemmed query words in title
+                query_word_overlap = sum(1 for qs in query_stems if qs in t_stems)
                 if query_word_overlap > 0:
-                    bonuses[i] = query_word_overlap / len(query_tokens) * max(bm25_scores.max() * 0.5, 0.5)
+                    bonuses[i] += (query_word_overlap / len(query_stems)) * max_bm25 * 0.8
 
-        # Section specificity: prefer deeper (more specific) sections
-        # 9.6.4 > 9.6 for the same query, since child sections have actual content
-        # while parent sections are often overview pages
+            # Query stems in curated keywords
+            kw_stems = set(_tokenize(' '.join(s.get('keywords', []))))
+            kw_overlap = sum(1 for qs in query_stems if qs in kw_stems)
+            if kw_overlap > 0:
+                bonuses[i] += (kw_overlap / len(query_stems)) * max_bm25 * 0.8
+
+        # Subsection boost: deeper sections are more specific
         for i, s in enumerate(self.sections):
-            depth = s['section_num'].count('.')  # 9.6=1, 9.6.4=2
-            if depth >= 2:  # Subsection (has at least 3 parts like 9.6.4)
-                bonuses[i] += bm25_scores.max() * 0.15 if bm25_scores.max() > 0 else 0.15
+            depth = s['section_num'].count('.')
+            if depth >= 2:
+                bonuses[i] += max_bm25 * 0.15
 
-        # Combined score
         combined = bm25_scores + bonuses
 
-        # Sort and return top results
         top_indices = np.argsort(combined)[::-1]
 
         results = []
         for idx in top_indices:
             if combined[idx] > 0:
                 s = self.sections[idx]
-                # Find the actual page within the section where query terms appear
-                result_page = self._find_best_page(s, query_tokens)
+                result_page = self._find_best_page(s, query_stems)
                 results.append(SearchResult(
                     section_num=s['section_num'],
                     title=s['title'],

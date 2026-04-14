@@ -356,6 +356,7 @@ async def chat(request: ChatRequest):
                     'section_num': r.section_num,
                     'title': r.title,
                     'page': r.page,
+                    'main_page': r.page,
                     'keywords': r.keywords[:8],
                 })
 

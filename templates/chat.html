@@ -586,11 +586,11 @@
             // Add context sections if available
             if (data.context_sections && data.context_sections.length > 0) {
                 htmlContent += '<div class="context-sections">';
-                htmlContent += '<h5>📚 Источники:</h5>';
+                htmlContent += '<h5>📚 Источники (нажмите для просмотра):</h5>';
                 data.context_sections.forEach(sec => {
                     const keywords = sec.keywords ? sec.keywords.slice(0, 3).join(', ') : '';
                     const keywordHint = keywords ? ` (${keywords})` : '';
-                    htmlContent += `<div class="context-section-item" onclick="openLightbox(${sec.page})" title="Открыть страницу ${sec.page}">`;
+                    htmlContent += `<div class="context-section-item" onclick="openInSection(${sec.page}, ${sec.main_page || sec.page})" title="Открыть страницу ${sec.page} в поиске">`;
                     htmlContent += `§${sec.section_num}: ${sec.title}${keywordHint}`;
                     htmlContent += `</div>`;
                 });
@@ -692,6 +692,11 @@
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') closeLightbox();
         });
+
+        function openInSection(mainPage) {
+            // Open search page in new tab, centered on the specific page
+            window.open(`/?page=${mainPage}`, '_blank');
+        }
     </script>
 </body>
 </html>

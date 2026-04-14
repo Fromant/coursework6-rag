@@ -770,6 +770,19 @@
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') closeLightbox();
         });
+
+        // Handle URL parameter: /?page=N opens search centered on that page
+        (function() {
+            const params = new URLSearchParams(window.location.search);
+            const pageNum = parseInt(params.get('page'));
+            if (pageNum && pageNum > 0) {
+                // Wait for DOM to be ready
+                setTimeout(function() {
+                    document.getElementById('pageInput').value = pageNum;
+                    jumpToPage();
+                }, 100);
+            }
+        })();
     </script>
 </body>
 </html>

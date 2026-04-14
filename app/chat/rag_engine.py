@@ -107,6 +107,7 @@ class RAGChatEngine:
                     'section_num': r.section_num,
                     'title': r.title,
                     'page': r.page,
+                    'main_page': r.page,  # The page where query terms were found
                     'keywords': r.keywords,
                     'page_text': section_data.get('page_text', ''),
                     'section_data': section_data,

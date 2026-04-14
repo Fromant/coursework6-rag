@@ -419,11 +419,17 @@
                 
                 if (data.answer_thumbnails && data.answer_thumbnails.length > 0) {
                     contextPages.innerHTML = '';
+                    const hint = document.createElement('p');
+                    hint.style.cssText = 'font-size:0.85rem;color:#7f8c8d;margin-bottom:0.5rem;';
+                    hint.textContent = 'Нажмите на страницу, чтобы открыть в поиске:';
+                    contextPages.appendChild(hint);
+
                     data.answer_thumbnails.forEach((thumb, idx) => {
                         const pageNum = data.answer_pages[idx];
                         const div = document.createElement('div');
                         div.className = 'context-page';
-                        div.onclick = () => openLightbox(thumb);
+                        div.onclick = () => openInSection(pageNum);
+                        div.style.cursor = 'pointer';
                         div.innerHTML = `
                             <div class="page-label">Страница ${pageNum}</div>
                             <img src="${thumb}" alt="Страница ${pageNum}">
@@ -454,6 +460,10 @@
         
         function skipQuestion() {
             loadQuestion();
+        }
+
+        function openInSection(mainPage) {
+            window.open(`/?page=${mainPage}`, '_blank');
         }
     </script>
 </body>

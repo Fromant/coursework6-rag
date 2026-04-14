@@ -60,8 +60,8 @@ class SectionExtractor:
                 toc_overview_pages.add(page_num)
                 continue
 
-            # Unit overview pages: 3+ subsections of the same unit
-            if len(matches) >= 3:
+            # Unit overview pages: 2+ subsections of the same unit
+            if len(matches) >= 2:
                 unit_prefixes = {}
                 for m in matches:
                     parts = m.group(1).split('.')
@@ -70,7 +70,7 @@ class SectionExtractor:
 
                 for prefix, sec_nums in unit_prefixes.items():
                     sub_sections = [s for s in sec_nums if len(s.split('.')) >= 3]
-                    if len(sub_sections) >= 3:
+                    if len(sub_sections) >= 2:
                         toc_overview_pages.add(page_num)
                         break
 
