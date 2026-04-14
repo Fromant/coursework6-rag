@@ -6,7 +6,7 @@
 
 - **Поиск по учебнику** — BM25 полнотекстовый поиск по содержимому секций. Результаты ведут на точную страницу, где найдены ключевые слова.
 - **RAG-чат** — задавайте вопросы на естественном языке, получайте ответы с цитатами из учебника и ссылками на страницы. Ответы кэшируются для повторных запросов.
-- **Тренажёр/Quiz** — режим проверки знаний с тремя типами вопросов на секцию. Семантическая валидация ответов через sentence-transformers.
+- **Тренажёр/Quiz** — режим проверки знаний с тремя типами вопросов на секцию. Семантическая валидация ответов через GGUF embedding-модель.
 - **Умные ключевые слова** — извлечение из таблиц ключевых терминов учебника и предметного указателя.
 - **Просмотр страниц** — PNG-изображения страниц учебника с навигацией.
 
@@ -36,30 +36,62 @@ python build_keywords.py --pdf books/DM2024.pdf --output data/sections_index.jso
 
 Генерация занимает 2-5 минут. Данные сохранятся в `data/`.
 
-### 2. Запустить приложение
+### 2. Скачать модели
+
+Создайте директорию `models/` и поместите в неё GGUF-модели:
+
+**LLM для чата** (одна из):
+- [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/gemma-4-E2B-it-GGUF) (~2GB, рекомендуется)
+- [`gemma-4-E4B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/gemma-4-E4B-it-GGUF) (~4GB)
+
+**Embedding для валидации ответов** (обязательно):
+- [`paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf`](https://huggingface.co/bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF) (~45MB)
+
+```bash
+mkdir -p models/
+# Скачайте модели в папку models/ (например, через huggingface-cli или git lfs)
+huggingface-cli download bartowski/gemma-4-E2B-it-GGUF gemma-4-E2B-it-Q4_0.gguf --local-dir models/ --local-dir-use-symlinks false
+huggingface-cli download bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf --local-dir models/ --local-dir-use-symlinks false
+```
+
+Или скачайте вручную и положите файлы в `models/`.
+
+### 3. Настроить модели
+
+Скопируйте `.env.example` в `.env` и укажите имена файлов моделей:
+
+```bash
+cp .env.example .env
+```
+
+```ini
+# .env
+LLM_MODEL_PATH=/models/gemma-4-E2B-it-Q4_0.gguf
+LLM_THREADS=4
+EMBEDDING_MODEL_PATH=/models/paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf
+```
+
+Все пути указаны относительно контейнера (`/models/` = папка `models/` в проекте).
+
+### 4. Запустить приложение
 
 ```bash
 docker compose up --build -d
 ```
 
-### 3. Открыть в браузере
+### 5. Открыть в браузере
 
 `http://localhost:8000`
 
-## RAG-чат
+## Без моделей
 
-Для использования чата с LLM поместите GGUF-модель в директорию `models/` проекта. Поддерживаемые модели:
-- `gemma-4-E2B-it-Q4_0.gguf` (~2GB, рекомендуется)
-- `gemma-4-E4B-it-Q4_K_M.gguf` (~4GB)
-- `qwen3.5-5b-instruct-Q4_0.gguf` (~3GB)
+Без LLM чат работает в fallback-режиме — показывает найденные разделы учебника.
 
-Измените `LLM_MODEL_PATH` в `docker-compose.yml` при необходимости.
+Без embedding-модели тренажёр не запустится — валидация ответов требует GGUF embedding.
 
-**Без LLM** чат работает в fallback-режиме — показывает найденные разделы учебника с ключевыми словами.
+## Кэширование чата
 
-### Ответы кэшируются
-
-Повторные запросы возвращают результат мгновенно (TTL 1 час, до 256 записей). Кэш сбрасывается при перезапуске сервера.
+Повторные запросы к чату возвращают результат мгновенно (TTL 1 час, до 256 записей). Кэш сбрасывается при перезапуске сервера.
 
 ## Доступ к данным
 
@@ -73,6 +105,7 @@ coursework6-uxui/
   main.py                    # FastAPI приложение
   docker-compose.yml         # Docker Compose конфигурация
   Dockerfile                 # Docker конфигурация
+  .env.example               # Пример конфигурации моделей
   build_keywords.py          # Скрипт генерации индекса
   app/
     search/
@@ -85,7 +118,7 @@ coursework6-uxui/
       question_template_generator.py # Генерация вопросов для тренажёра
       text_cleaner.py                # Очистка текста от артефактов PDF
     models/
-      answer_validator.py  # Семантическая проверка ответов
+      answer_validator.py  # Семантическая проверка ответов (GGUF embeddings)
   templates/
     index.html             # UI поиска
     chat.html              # UI RAG-чата (KaTeX + markdown)
@@ -93,6 +126,9 @@ coursework6-uxui/
   data/
     pages/                 # PNG страницы
     sections_index.json   # Индекс секций
+  models/                  # GGUF модели (LLM + embedding)
+    gemma-4-E2B-it-Q4_0.gguf
+    paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf
   books/
     DM2024.pdf            # Исходный учебник
 ```
@@ -123,7 +159,9 @@ BM25 на объединённом корпусе: `{заголовок} {клю
 4. Ответ рендерится с KaTeX (формулы) и markdown (списки, заголовки)
 5. Ответ кэшируется — повторный запрос возвращается мгновенно
 
-Все модели загружаются при старте сервера. LLM модель берётся из `models/` в проекте, sentence-transformers загружается один раз в кэш HuggingFace.
+### Валидация ответов
+
+Используется GGUF embedding-модель (llama-cpp-python) для вычисления семантической близости между ответом студента и эталонным ответом.
 
 ### Генерация вопросов
 
@@ -169,9 +207,9 @@ curl -X POST http://localhost:8000/api/simulator/validate \
 - Исходный PDF: ~30MB
 - PNG изображения: ~167MB (1738 страниц)
 - Индекс секций: ~200KB
-- Модель sentence-transformers: ~120MB
-- LLM модель (опционально): ~2-4GB (GGUF)
-- Docker образ: ~1.5GB
+- LLM модель: ~2-4GB (GGUF)
+- Embedding модель: ~45MB (GGUF)
+- Docker образ: ~500MB (без PyTorch)
 
 ## Ограничения
 

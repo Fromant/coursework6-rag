@@ -19,15 +19,9 @@ class AnswerValidator:
 
     MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf"
 
-    def __init__(self, model_path: Optional[str] = None):
+    def __init__(self, model_path: Optional[str] = None, device: Optional[str] = None):
         self.model = None
         self.model_name = self.MODEL_NAME
-
-        if model_path is None:
-            # Default: look in ./models/ relative to project root
-            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            model_path = os.path.join(base_dir, "models", self.MODEL_NAME)
-
         self.model_path = model_path
 
     def load_model(self):
