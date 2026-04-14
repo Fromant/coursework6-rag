@@ -50,6 +50,29 @@ class BM25Search:
     def _tokenize(self, text: str) -> List[str]:
         return re.findall(r'\b\w+\b', text.lower())
 
+    def _find_best_page(self, section: Dict[str, Any], query_tokens: List[str]) -> int:
+        """
+        Find the page within a section where query terms appear most prominently.
+
+        Falls back to section['page'] if no per-page text is available.
+        """
+        page_texts = section.get('page_texts', [])
+        if not page_texts:
+            return section['page']
+
+        # Count query token matches per page
+        best_score = -1
+        best_page = section['page']
+
+        for pt in page_texts:
+            text_lower = pt['text'].lower()
+            score = sum(1 for qt in query_tokens if qt in text_lower)
+            if score > best_score:
+                best_score = score
+                best_page = pt['page']
+
+        return best_page
+
     def search(self, query: str, top_k: int = 5) -> List[SearchResult]:
         query_tokens = self._tokenize(query)
 
@@ -92,10 +115,12 @@ class BM25Search:
         for idx in top_indices:
             if combined[idx] > 0:
                 s = self.sections[idx]
+                # Find the actual page within the section where query terms appear
+                result_page = self._find_best_page(s, query_tokens)
                 results.append(SearchResult(
                     section_num=s['section_num'],
                     title=s['title'],
-                    page=s['page'],
+                    page=result_page,
                     score=float(combined[idx]),
                     keywords=s.get('keywords', [])
                 ))

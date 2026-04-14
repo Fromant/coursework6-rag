@@ -634,16 +634,18 @@
         }
 
         function formatMessage(text) {
-            // Convert markdown-like formatting to HTML
             let html = text;
 
             // Code blocks: ```code```
             html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-                return `<pre><code class="language-${lang}">${code.trim()}</code></pre>`;
+                return `<pre><code class="language-${lang}">${escapeHtml(code.trim())}</code></pre>`;
             });
 
             // Inline code: `code`
             html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+
+            // Headers: #### text
+            html = html.replace(/^#{1,4}\s+(.+)$/gm, '<strong>$1</strong>');
 
             // Bold: **text**
             html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
@@ -651,22 +653,36 @@
             // Italic: *text*
             html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
 
+            // Bullet lists: "- item" or "* item"
+            html = html.replace(/^[*\-]\s+(.+)$/gm, '<li>$1</li>');
+            // Wrap consecutive <li> in <ul>
+            html = html.replace(/((?:<li>.*<\/li>\s*)+)/g, '<ul>$1</ul>');
+
             // Blockquotes: > text
             html = html.replace(/^>\s+(.+)$/gm, '<blockquote>$1</blockquote>');
 
-            // Line breaks to paragraphs
+            // Paragraphs: split by double newlines, wrap non-HTML blocks
             html = html.split('\n\n').map(p => {
                 p = p.trim();
                 if (!p) return '';
-                // Don't wrap pre/blocks in <p>
-                if (p.startsWith('<pre>') || p.startsWith('<blockquote>')) return p;
+                if (p.startsWith('<pre>') || p.startsWith('<blockquote>') ||
+                    p.startsWith('<ul>') || p.startsWith('<li>')) return p;
                 return `<p>${p}</p>`;
             }).join('');
+
+            // Single newlines to <br> inside paragraphs only
+            html = html.replace(/<p>(.*?)<\/p>/gs, (match, content) => {
+                return `<p>${content.replace(/\n/g, '<br>')}</p>`;
+            });
 
             // Bullet points
             html = html.replace(/•/g, '•');
 
             return html;
+        }
+
+        function escapeHtml(str) {
+            return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         }
 
         function scrollToBottom() {

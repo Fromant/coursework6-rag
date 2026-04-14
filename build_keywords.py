@@ -251,23 +251,27 @@ def build_keywords(pdf_path: str, output_path: str):
 
     for idx, section in enumerate(sections):
         page_num = section['page'] - 1  # Convert to 0-based
-        section_text = ""
+        page_texts = []
         if 0 <= page_num < len(doc):
-            texts = []
             # Capture up to 5 pages to cover the full section content
             for p in range(page_num, min(page_num + 5, len(doc))):
                 text = doc[p].get_text("text")
                 if text and len(text) > 50:
-                    texts.append(text)
-            section_text = '\n\n'.join(texts)[:5000]
+                    # Strip page header artifacts
+                    text = re.sub(r'\s*\(\d+/\d+\)\s*', ' ', text)
+                    text = re.sub(r'^\d+\s*/\s*\d+\s*$', '', text, flags=re.MULTILINE)
+                    text = ' '.join(text.split())
+                    page_texts.append({
+                        'page': p + 1,  # 1-based
+                        'text': text,
+                    })
 
-        # Strip page header artifacts like "(X/Y)" and page numbers from text
-        section_text = re.sub(r'\s*\(\d+/\d+\)\s*', ' ', section_text)
-        section_text = re.sub(r'^\d+\s*/\s*\d+\s*$', '', section_text, flags=re.MULTILINE)
-        section_text = ' '.join(section_text.split())  # Normalize whitespace
+        # Combined text for RAG and questions
+        section_text = '\n\n'.join(p['text'] for p in page_texts)[:5000]
 
-        # Store page text for RAG retrieval
+        # Store for RAG retrieval
         section["page_text"] = section_text
+        section["page_texts"] = page_texts  # Per-page breakdown for search
 
         questions = question_gen.generate_questions(section, section_text=section_text, num_questions=3)
         section["quiz_questions"] = questions
