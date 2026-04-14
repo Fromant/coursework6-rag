@@ -5,10 +5,9 @@
 venv/
 .venv/
 
-# Large binary files - generated at runtime or downloaded
+# Large binary files - generated at runtime
 books/**
 data/
-models/
 
 # Logs
 *.log

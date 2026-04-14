@@ -2,42 +2,52 @@
 Answer validator using semantic similarity and keyword matching.
 
 Validates student answers against reference answers using:
-1. Semantic similarity (sentence transformers)
+1. Semantic similarity (GGUF embedding model via llama-cpp-python)
 2. Keyword overlap
 3. Question relevance
 """
 
+import os
 from typing import List, Tuple, Dict, Optional
-from sentence_transformers import SentenceTransformer, util
-import torch
 import re
+
+from llama_cpp import Llama
 
 
 class AnswerValidator:
     """Validates student answers using semantic similarity + keyword matching."""
 
-    MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+    MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf"
 
-    def __init__(self, model_name: str = MODEL_NAME, device: Optional[str] = None):
+    def __init__(self, model_path: Optional[str] = None):
         self.model = None
-        self.model_name = model_name
+        self.model_name = self.MODEL_NAME
 
-        if device is None:
-            if torch.cuda.is_available():
-                self.device = "cuda"
-            elif torch.backends.mps.is_available():
-                self.device = "mps"
-            else:
-                self.device = "cpu"
-        else:
-            self.device = device
+        if model_path is None:
+            # Default: look in ./models/ relative to project root
+            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            model_path = os.path.join(base_dir, "models", self.MODEL_NAME)
+
+        self.model_path = model_path
 
     def load_model(self):
-        """Load the sentence transformer model."""
-        if self.model is None:
-            print(f"Loading sentence transformer model: {self.model_name} on {self.device}...")
-            self.model = SentenceTransformer(self.model_name, device=self.device)
-            print("Model loaded successfully!")
+        """Load the GGUF embedding model."""
+        if self.model is not None:
+            return
+
+        if not os.path.exists(self.model_path):
+            raise FileNotFoundError(f"Embedding model not found at {self.model_path}")
+
+        print(f"Loading embedding model: {os.path.basename(self.model_path)}...")
+        self.model = Llama(
+            model_path=self.model_path,
+            n_ctx=512,
+            embedding=True,
+            n_gpu_layers=0,
+            verbose=False,
+            use_mlock=True,
+        )
+        print("Embedding model loaded successfully!")
 
     def validate_answer(
         self,
@@ -49,13 +59,6 @@ class AnswerValidator:
     ) -> Tuple[bool, float, Dict]:
         """
         Validate a student's answer.
-
-        Args:
-            student_answer: Student's answer text
-            question: The question that was asked
-            reference_answer: Correct reference answer
-            section_title: Title of the section
-            keywords: Keywords from the section
 
         Returns:
             Tuple of (is_correct, similarity_score, details_dict)
@@ -98,16 +101,37 @@ class AnswerValidator:
 
         return is_correct, combined_score, details
 
+    def _get_embedding(self, text: str) -> List[float]:
+        """Get embedding vector for a text using the GGUF model."""
+        result = self.model.create_embedding(prompt=text)
+        # llama-cpp-python returns {"data": [{"embedding": [...], "index": 0}]}
+        if "data" in result:
+            return result["data"][0]["embedding"]
+        return []
+
+    def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
+        """Calculate cosine similarity between two vectors."""
+        if not vec1 or not vec2:
+            return 0.0
+
+        dot_product = sum(a * b for a, b in zip(vec1, vec2))
+        norm1 = sum(a * a for a in vec1) ** 0.5
+        norm2 = sum(b * b for b in vec2) ** 0.5
+
+        if norm1 == 0 or norm2 == 0:
+            return 0.0
+
+        return dot_product / (norm1 * norm2)
+
     def _semantic_similarity(self, text1: str, text2: str) -> float:
         """Calculate semantic similarity between two texts."""
         if not text1 or not text2:
             return 0.0
 
-        with torch.no_grad():
-            embedding1 = self.model.encode(text1, convert_to_tensor=True, show_progress_bar=False)
-            embedding2 = self.model.encode(text2, convert_to_tensor=True, show_progress_bar=False)
+        embedding1 = self._get_embedding(text1)
+        embedding2 = self._get_embedding(text2)
 
-        return util.cos_sim(embedding1, embedding2).item()
+        return self._cosine_similarity(embedding1, embedding2)
 
     def _keyword_overlap(self, student_answer: str, keywords: List[str]) -> float:
         """Calculate keyword overlap score."""
@@ -166,8 +190,8 @@ class AnswerValidator:
             return "very_low"
 
 
-def initialize_validator():
+def initialize_validator(model_path: Optional[str] = None):
     """Initialize the validator (call during app startup)."""
-    validator = AnswerValidator()
+    validator = AnswerValidator(model_path=model_path)
     validator.load_model()
     return validator

@@ -78,7 +78,8 @@ async def startup_event():
 
     # Initialize answer validator with semantic similarity
     print("Loading answer validator model...")
-    answer_validator = initialize_validator()
+    validator_model_path = str(BASE_DIR / "models" / "paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf")
+    answer_validator = initialize_validator(validator_model_path)
     print("Answer validator ready!")
 
     # Initialize RAG chat engine (optional - only if model is available)
