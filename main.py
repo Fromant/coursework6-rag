@@ -3,6 +3,7 @@ import os
 import hashlib
 import time
 import uuid
+import json
 import asyncio
 import threading
 from pathlib import Path
@@ -21,6 +22,7 @@ app = FastAPI(title="Дискретная математика - RAG")
 
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+STATIC_DIR = BASE_DIR / "static"
 
 search_engine = None
 sections_index = []
@@ -166,6 +168,25 @@ async def get_page_image(filename: str):
         raise HTTPException(status_code=404, detail="Image not found")
 
     return FileResponse(img_path, media_type="image/png")
+
+
+@app.get("/static/css/{filename}")
+async def get_css(filename: str):
+    print(f"[GET] /static/css/{filename}")
+    static_path = STATIC_DIR / "css" / filename
+    print(f"  path={static_path} exists={static_path.exists()}")
+    if not static_path.exists():
+        raise HTTPException(status_code=404, detail=f"CSS not found: {filename}")
+    return FileResponse(static_path, media_type="text/css")
+
+@app.get("/static/js/{filename}")
+async def get_js(filename: str):
+    print(f"[GET] /static/js/{filename}")
+    static_path = STATIC_DIR / "js" / filename
+    print(f"  path={static_path} exists={static_path.exists()}")
+    if not static_path.exists():
+        raise HTTPException(status_code=404, detail=f"JS not found: {filename}")
+    return FileResponse(static_path, media_type="application/javascript")
 
 
 def get_page_range(center_page: int, offset: int = 0) -> list:
@@ -447,6 +468,12 @@ def _stream_chat_generator(stream_id: str, query: str, top_k: int):
     with _stream_lock:
         _active_streams[stream_id] = {'done': False, 'cancelled': False}
 
+    context_sections = []
+    model_name = 'unknown'
+    input_token_count = 0
+    output_token_count = 0
+    generation_time = 0
+
     try:
         if not rag_chat_engine:
             answer, context_sections = _build_fallback_answer(query, top_k)
@@ -460,38 +487,15 @@ def _stream_chat_generator(stream_id: str, query: str, top_k: int):
                 'context_sections': context_sections,
                 'generation_time': 0,
                 'model': 'fallback',
+                'input_tokens': 0,
+                'output_tokens': 0,
             }
-            yield f"data: [DONE]{metadata}\n\n"
+            yield f"data: [DONE]{json.dumps(metadata)}\n\n"
             return
 
         start_time = time.time()
+        retrieve_start = time.time()
 
-        try:
-            for token in rag_chat_engine.generate_answer_stream(
-                query=query,
-                top_k=top_k,
-            ):
-                with _stream_lock:
-                    if _active_streams.get(stream_id, {}).get('cancelled'):
-                        return
-                yield f"data: {token}\n\n"
-
-        except Exception as e:
-            print(f"LLM streaming error: {e}")
-            answer, context_sections = _build_fallback_answer(query, top_k)
-            for chunk in [answer]:
-                yield f"data: {chunk}\n\n"
-            metadata = {
-                'context_sections': context_sections,
-                'generation_time': 0,
-                'model': 'fallback',
-                'error': str(e),
-            }
-            yield f"data: [DONE]{metadata}\n\n"
-            return
-
-        generation_time = time.time() - start_time
-        context_sections = []
         if rag_chat_engine and rag_chat_engine.sections_index:
             results = rag_chat_engine.retrieve_context(query, top_k=top_k)
             context_sections = [
@@ -503,13 +507,57 @@ def _stream_chat_generator(stream_id: str, query: str, top_k: int):
                 }
                 for s in results
             ]
+            # Estimate input tokens (rough: ~4 chars per token for Russian)
+            input_token_count = sum(len(s.get('page_text', '') or '') for s in results) // 4
+
+        retrieve_time = time.time() - retrieve_start
+
+        # Send context sections early so user sees sources immediately
+        meta_early = {
+            'context_sections': context_sections,
+            'model': os.path.basename(rag_chat_engine.model_path) if rag_chat_engine else 'unknown',
+        }
+        yield f"data: [META]{json.dumps(meta_early)}\n\n"
+
+        try:
+            for token in rag_chat_engine.generate_answer_stream(
+                query=query,
+                top_k=top_k,
+            ):
+                with _stream_lock:
+                    if _active_streams.get(stream_id, {}).get('cancelled'):
+                        return
+                output_token_count += 1
+                yield f"data: {token}\n\n"
+
+        except Exception as e:
+            print(f"LLM streaming error: {e}")
+            answer, context_sections = _build_fallback_answer(query, top_k)
+            for chunk in [answer]:
+                yield f"data: {chunk}\n\n"
+            metadata = {
+                'context_sections': context_sections,
+                'generation_time': round(time.time() - start_time, 2),
+                'model': 'fallback',
+                'error': str(e),
+                'input_tokens': input_token_count,
+                'output_tokens': 0,
+            }
+            yield f"data: [DONE]{json.dumps(metadata)}\n\n"
+            return
+
+        generation_time = time.time() - start_time
+        model_name = os.path.basename(rag_chat_engine.model_path) if rag_chat_engine else 'unknown'
 
         metadata = {
             'context_sections': context_sections,
             'generation_time': round(generation_time, 2),
-            'model': os.path.basename(rag_chat_engine.model_path) if rag_chat_engine else 'unknown',
+            'retrieve_time': round(retrieve_time, 2),
+            'model': model_name,
+            'input_tokens': input_token_count,
+            'output_tokens': output_token_count,
         }
-        yield f"data: [DONE]{metadata}\n\n"
+        yield f"data: [DONE]{json.dumps(metadata)}\n\n"
 
     finally:
         with _stream_lock:
@@ -519,7 +567,7 @@ def _stream_chat_generator(stream_id: str, query: str, top_k: int):
 
 class ChatRequest(BaseModel):
     message: str
-    top_k: int = 5
+    top_k: int = 3
 
 
 @app.post("/api/chat/stream")

@@ -33,17 +33,11 @@ mkdir -p books
 Скачать GGUF-модели в папку `models/`:
 
 **LLM для чата**:
-- [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/gemma-4-E2B-it-GGUF) (~3GB)
-- [`gemma-4-E4B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/gemma-4-E4B-it-GGUF) (~5GB)
+- [`gemma-4-E2B-it-Q4_0.gguf`](https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF) (~3GB)
+- [`gemma-4-E4B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/google_gemma-4-E4B-it-GGUF) (~5GB)
 
 **Embedding для валидации ответов**:
-- [`paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf`](https://huggingface.co/bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF) (~45MB)
-
-```bash
-mkdir -p models/
-huggingface-cli download bartowski/gemma-4-E2B-it-GGUF gemma-4-E2B-it-Q4_0.gguf --local-dir models/ --local-dir-use-symlinks false
-huggingface-cli download bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GGUF paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf --local-dir models/ --local-dir-use-symlinks false
-```
+- [`paraphrase-multilingual-MiniLM-L12-118M-v2-Q4_K_M.gguf`](https://huggingface.co/mykor/paraphrase-multilingual-MiniLM-L12-v2.gguf) (~120MB)
 
 ### 2. Настроить модели
 
@@ -51,7 +45,7 @@ huggingface-cli download bartowski/paraphrase-multilingual-MiniLM-L12-118M-v2-GG
 cp .env.example .env
 ```
 
-В `.env` указать пути к моделям (по умолчанию уже прописаны):
+В `.env` указать пути к моделям:
 
 ```ini
 LLM_MODEL_PATH=/models/gemma-4-E2B-it-Q4_0.gguf
@@ -87,12 +81,6 @@ python scripts/build.py --pdf books/DM2024.pdf
 ```
 
 Данные будут созданы в папке `data/`.
-
-## Без моделей
-
-Без LLM чат работает в fallback-режиме — показывает найденные разделы учебника.
-
-Без embedding-модели тренажёр не запустится — валидация ответов требует GGUF embedding.
 
 ## Навигация по разделам
 
